@@ -12,8 +12,7 @@ import {
   TEXT_OUTPUT_MAX_BYTES,
 } from '../src/utils/tool-guard.js'
 import { formatUntrustedBody } from '../src/utils/format.js'
-import { PRE_SCRUB_CAP_BYTES, PRE_SCRUB_CUT_MARKER, testScrubBudgetMs } from '../src/utils/scrub-bounds.js'
-import { maskSensitiveTextFields } from '../src/utils/sink-sensitive-text.js'
+import { PRE_SCRUB_CAP_BYTES, PRE_SCRUB_CUT_MARKER, _setScrubNowForTests } from '../src/utils/scrub-bounds.js'
 import {
   _resetStdioConsoleSinkForTests,
   _resetStdioProtocolModeForTests,
@@ -237,7 +236,7 @@ describe('corpus idempotent safeText', () => {
     _resetStdioConsoleSinkForTests()
     _resetStdioProtocolModeForTests()
     vi.restoreAllMocks()
-    testScrubBudgetMs.value = undefined
+    _setScrubNowForTests()
   })
 
   it.each(idempotentRows)('$id idempotent triple', async (row) => {
@@ -273,7 +272,7 @@ describe('corpus raw_tool_guard path', () => {
 describe('corpus timing budgets', () => {
   afterEach(() => {
     vi.restoreAllMocks()
-    testScrubBudgetMs.value = undefined
+    _setScrubNowForTests()
   })
 
   it.each(timingRows)('$id timing $family', { timeout: 10_000 }, (row) => {
@@ -300,7 +299,7 @@ describe('corpus timing budgets', () => {
 describe('corpus cap_straddle', () => {
   afterEach(() => {
     vi.restoreAllMocks()
-    testScrubBudgetMs.value = undefined
+    _setScrubNowForTests()
   })
 
   it.each(capRows)('$id cap_straddle', (row) => {
@@ -315,7 +314,11 @@ describe('corpus cap_straddle', () => {
         out = formatUntrustedBody(input, (row.fn_args?.maxLen as number) ?? 64 * 1024)
       else throw new Error(`unknown fn ${row.fn}`)
       assertNoPartialNeedle(out, token, minPartial)
-      expect(out).toContain(PRE_SCRUB_CUT_MARKER)
+      if (Buffer.byteLength(input, 'utf8') > PRE_SCRUB_CAP_BYTES) {
+        expect(out).toBe(REDACTION_GUARD_ERROR_TEXT)
+      } else {
+        expect(out).toContain(PRE_SCRUB_CUT_MARKER)
+      }
     }
   })
 })
@@ -325,18 +328,15 @@ describe('corpus scrub_budget_exceeded', () => {
     _resetStdioConsoleSinkForTests()
     _resetStdioProtocolModeForTests()
     vi.restoreAllMocks()
-    testScrubBudgetMs.value = undefined
+    _setScrubNowForTests()
   })
 
   it.each(scrubBudgetRows)('$id scrub_budget $path_mode', { timeout: 10_000 }, async (row) => {
-    testScrubBudgetMs.value = 1
-    const originalMask = maskSensitiveTextFields
-    vi.spyOn(sinkSensitive, 'maskSensitiveTextFields').mockImplementation((text) => {
-      const end = performance.now() + 8
-      while (performance.now() < end) {
-        /* burn */
-      }
-      return originalMask(text)
+    let calls = 0n
+    _setScrubNowForTests(() => {
+      const n = calls
+      calls += 1_000_000_000n
+      return n
     })
     const needle = row.needle!
     const input = row.input!

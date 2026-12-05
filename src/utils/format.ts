@@ -176,6 +176,7 @@ export function textContent(text: string): { type: 'text'; text: string } {
  */
 export function formatError(error: unknown, context: string): string {
   const msg = safeErrorText(error instanceof Error ? error.message : coerceToText(error));
+  if (msg === REDACTION_GUARD_ERROR_TEXT) return REDACTION_GUARD_ERROR_TEXT;
   return (
     `❌ ${sanitizeUntrustedInline(context, MAX_ERROR_CONTEXT_LEN)} failed. ` +
     `AgentPay did not complete the operation.\n` +
@@ -574,9 +575,10 @@ export function formatUntrustedBody(body: string, maxLen: number): string {
   try {
     redacted = safeText(body)
   } catch (e) {
-    if (e instanceof ScrubBudgetExceededError) redacted = REDACTION_GUARD_ERROR_TEXT
+    if (e instanceof ScrubBudgetExceededError) return REDACTION_GUARD_ERROR_TEXT
     else throw e
   }
+  if (redacted === REDACTION_GUARD_ERROR_TEXT) return REDACTION_GUARD_ERROR_TEXT
   const hadPreScrubCut = redacted.includes(PRE_SCRUB_CUT_MARKER)
   let truncated =
     redacted.length > maxLen ? redacted.slice(0, maxLen) + '\n\n... [response truncated]' : redacted

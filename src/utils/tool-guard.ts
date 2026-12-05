@@ -73,6 +73,7 @@ export function redactToolResult(result: unknown): ToolResult {
       if (e instanceof ScrubBudgetExceededError) return withholdToolResult('scrub-budget')
       return withholdToolResult('redact')
     }
+    if (text === REDACTION_GUARD_ERROR_TEXT) return withholdToolResult('scrub-budget')
     if (new TextEncoder().encode(text).length > TEXT_OUTPUT_MAX_BYTES) {
       return withholdToolResult('size-cap')
     }
@@ -93,6 +94,7 @@ export async function guardToolCall(
   } catch (error: unknown) {
     try {
       const formatted = formatError(error, `Tool "${sanitizeUntrustedInline(String(name), 64)}"`)
+      if (formatted === REDACTION_GUARD_ERROR_TEXT) return withholdToolResult('scrub-budget')
       return {
         content: [toolText(formatted)],
         isError: true,

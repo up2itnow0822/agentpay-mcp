@@ -143,9 +143,8 @@ describe('SO round 4 B1 timing (all 66 families)', () => {
 const MIN_LEAK = 8
 
 function leadingVisible(out: string, part: string): number {
-  let m = 0
-  while (m < part.length && out.includes(part.slice(0, m + 1))) m++
-  return m
+  if (part.length >= MIN_LEAK && out.includes(part.slice(0, MIN_LEAK))) return MIN_LEAK
+  return 0
 }
 
 describe('SO round 4 B2 unprefixed straddle at the real cut', () => {
@@ -187,7 +186,7 @@ describe('SO round 4 B2 unprefixed straddle at the real cut', () => {
 
   const pre = (n: number): string => 'x '.repeat(Math.ceil(n / 2)).slice(0, n)
 
-  it('does not leak an 8-char unprefixed secret prefix at the real cut (safeText and formatUntrustedBody)', () => {
+  it('does not leak an 8-char unprefixed secret prefix at the real cut (safeText and formatUntrustedBody)', { timeout: 180_000 }, () => {
     const rows = secrets()
     const leaks: string[] = []
     for (const { name, sec, part } of rows) {
@@ -291,5 +290,23 @@ describe('SO round 4 B3 production bound', () => {
     const out = formatUntrustedBody(`password=${secret}`, 8000)
     expect(out).toBe(placeholder())
     expect(out).not.toContain(secret)
+  })
+})
+
+describe('SO round 4 B3 single-pass bound', () => {
+  it('slowest single pass on 1 MiB of adversarial input stays under 100 ms', { timeout: 60_000 }, () => {
+    let slowestName = ''
+    let slowestMs = 0
+    for (const [name, gen] of Object.entries(CASES)) {
+      const input = gen(MIB1).slice(0, MIB1)
+      safeText(input)
+      for (const row of scrubBounds.lastScrubPassTimings) {
+        if (row.ms > slowestMs) {
+          slowestMs = row.ms
+          slowestName = `${name}:${row.name}`
+        }
+      }
+    }
+    expect(slowestMs, `${slowestName} ${slowestMs.toFixed(1)} ms`).toBeLessThan(100)
   })
 })

@@ -8,20 +8,25 @@
  */
 import { format } from 'node:util'
 import * as viemAccounts from 'viem/accounts'
-import { runWithScrubBudget, ScrubBudgetExceededError, truncateForPreScrub } from './scrub-pipeline.js'
+import { runScrubWithBounds, ScrubBudgetExceededError } from './scrub-pipeline.js'
 import { maskSensitiveTextFields } from './sink-sensitive-text.js'
 import {
   REDACTION_GUARD_ERROR_TEXT,
-  PRE_SCRUB_CAP_BYTES,
-  PRE_SCRUB_CUT_MARKER,
-  PRE_SCRUB_TAIL_DROP_BYTES,
+  SCRUB_BUDGET_PLACEHOLDER,
   TEXT_OUTPUT_MAX_BYTES,
-  testScrubBudgetMs,
+  type ScrubDeadlineCtx,
 } from './scrub-bounds.js'
 
 export { ScrubBudgetExceededError } from './scrub-pipeline.js'
-export { PRE_SCRUB_CAP_BYTES, PRE_SCRUB_CUT_MARKER, PRE_SCRUB_TAIL_DROP_BYTES, testScrubBudgetMs } from './scrub-bounds.js'
-export { REDACTION_GUARD_ERROR_TEXT, TEXT_OUTPUT_MAX_BYTES } from './scrub-bounds.js'
+export {
+  PRE_SCRUB_CAP_BYTES,
+  PRE_SCRUB_CUT_MARKER,
+  PRE_SCRUB_TAIL_DROP_BYTES,
+  SCRUB_BUDGET_PLACEHOLDER,
+  REDACTION_GUARD_ERROR_TEXT,
+  TEXT_OUTPUT_MAX_BYTES,
+  _setScrubNowForTests,
+} from './scrub-bounds.js'
 
 let bip39: Set<string> | null | undefined
 /** The BIP-39 English wordlist viem ships; null if unavailable (e.g. a test mock). */
@@ -146,14 +151,6 @@ const HEADER_RE = new RegExp(
   `\\b(${HTTP_HEADER_NON_COOKIE_ALT})(\\s*[:=]\\s*)([^\\r\\n]*)`,
   'gi'
 )
-const JSON_COOKIE_HEADER_ARRAY_RE = new RegExp(
-  `"(${HTTP_HEADER_COOKIE_PAIR_ALT})"\\s*:\\s*(\\[[\\s\\S]*?\\])`,
-  'gi'
-)
-const SINGLE_QUOTED_COOKIE_HEADER_ARRAY_RE = new RegExp(
-  `'(${HTTP_HEADER_COOKIE_PAIR_ALT})'\\s*:\\s*(\\[[\\s\\S]*?\\])`,
-  'gi'
-)
 const CLI_SENSITIVE_FLAG_RE =
   /\B--(?:access[-_]?token|api[-_]?key|client[-_]?secret|password|secret|x[-_]?api[-_]?key)(?:=|\s+)([^\s"'`,]+)/gi
 const JSON_HEADER_RE = new RegExp(
@@ -174,7 +171,7 @@ const SINGLE_QUOTED_SET_COOKIE_HEADER_RE = new RegExp(
 )
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi
 const USERINFO_AT_RE =
-  /(?:^|(?<=[\s(,;"'`]))([a-zA-Z0-9._-]{1,64}):([^@\s'"`,;]+)@([a-zA-Z0-9][a-zA-Z0-9.-]*)/g
+  /(?:^|(?<=[\s,;"'`]))([a-zA-Z0-9._-]{1,64}):([^@\s'"`,;()]{1,256})@([a-zA-Z0-9][a-zA-Z0-9.-]{0,253})/g
 /** R6: JWT-shaped tokens (three base64url segments; header segment starts with eyJ). */
 const JWT_RE = /eyJ[A-Za-z0-9_-]*(?:\s*\.\s*)[A-Za-z0-9_-]+(?:\s*\.\s*)[A-Za-z0-9_-]+/g
 // Any whitespace between words (incl. NBSP), so a mnemonic split across lines still matches.
@@ -265,46 +262,87 @@ function redactCliSensitiveFlagsLinear(text: string): string {
     '--x-api-key',
     '--x_api_key',
   ] as const
-  let out = text
-  for (const flag of flags) {
-    let i = 0
-    while (i < out.length) {
-      const at = out.indexOf(flag, i)
-      if (at < 0) break
-      const before = at === 0 ? '' : out[at - 1]!
-      if (at > 0 && (/[A-Za-z0-9_-]/.test(before) || before === '-')) {
-        i = at + flag.length
+  const nextAt: number[] = flags.map(() => 0)
+  const parts: string[] = []
+  let i = 0
+  const isFlagPrefix = (at: number): boolean => {
+    if (at <= 0) return false
+    const before = text[at - 1]!
+    return /[A-Za-z0-9_-]/.test(before) || before === '-'
+  }
+  const findFlagFrom = (flagIdx: number, from: number): number => {
+    if (nextAt[flagIdx]! < 0) return -1
+    let start = Math.max(from, nextAt[flagIdx]!)
+    const flag = flags[flagIdx]!
+    while (start < text.length) {
+      const at = text.indexOf(flag, start)
+      if (at < 0) {
+        nextAt[flagIdx] = -1
+        return -1
+      }
+      if (isFlagPrefix(at)) {
+        start = at + flag.length
         continue
       }
-      let valStart = at + flag.length
-      if (out[valStart] === '=') {
-        valStart++
-      } else if (out[valStart] === ' ' || out[valStart] === '\t') {
-        valStart = valStart + 1
-        while (valStart < out.length && (out[valStart] === ' ' || out[valStart] === '\t')) valStart++
-      } else {
-        i = at + flag.length
-        continue
-      }
-      let valEnd = valStart
-      while (valEnd < out.length && !/[\s"'`,]/.test(out[valEnd]!)) valEnd++
-      if (valEnd > valStart) {
-        out = out.slice(0, valStart) + '[redacted]' + out.slice(valEnd)
-        i = valStart + '[redacted]'.length
-      } else {
-        i = at + flag.length
+      nextAt[flagIdx] = at
+      return at
+    }
+    nextAt[flagIdx] = -1
+    return -1
+  }
+  while (i < text.length) {
+    let best = -1
+    let bestFlag: (typeof flags)[number] | null = null
+    for (let f = 0; f < flags.length; f++) {
+      const at = findFlagFrom(f, i)
+      if (at >= 0 && (best < 0 || at < best)) {
+        best = at
+        bestFlag = flags[f]!
       }
     }
+    if (best < 0 || bestFlag === null) {
+      parts.push(text.slice(i))
+      break
+    }
+    let valStart = best + bestFlag.length
+    if (text[valStart] === '=') {
+      valStart++
+    } else if (text[valStart] === ' ' || text[valStart] === '\t') {
+      valStart++
+      while (valStart < text.length && (text[valStart] === ' ' || text[valStart] === '\t')) valStart++
+    } else {
+      parts.push(text.slice(i, best + bestFlag.length))
+      i = best + bestFlag.length
+      continue
+    }
+    let valEnd = valStart
+    while (valEnd < text.length && !/[\s"'`,]/.test(text[valEnd]!)) valEnd++
+    if (valEnd > valStart) {
+      parts.push(text.slice(i, valStart), '[redacted]')
+      i = valEnd
+    } else {
+      parts.push(text.slice(i, best + bestFlag.length))
+      i = best + bestFlag.length
+    }
   }
-  return out
+  return parts.join('')
 }
 
 function redactJwtLinear(text: string): string {
-  if (!text.includes('eyJ') && !text.toLowerCase().includes('eyj')) return text
+  if (!text.includes('eyJ') && !text.includes('eyj') && !text.includes('EYJ') && !text.includes('Eyj')) return text
   let out = ''
   let i = 0
   const len = text.length
-  const isSeg = (ch: string) => /[A-Za-z0-9_-]/.test(ch)
+  const isSeg = (ch: string) => {
+    const c = ch.charCodeAt(0)
+    return (
+      (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      c === 45 ||
+      c === 95
+    )
+  }
   while (i < len) {
     if (text.slice(i, i + 3).toLowerCase() !== 'eyj') {
       out += text[i]
@@ -315,18 +353,19 @@ function redactJwtLinear(text: string): string {
     while (j < len && isSeg(text[j]!)) j++
     while (j < len && text[j] === ' ') j++
     if (j >= len || text[j] !== '.') {
-      out += text[i]
-      i++
+      out += text.slice(i, j)
+      i = j
       continue
     }
-    j++
+    const afterFirstDot = j + 1
+    j = afterFirstDot
     while (j < len && text[j] === ' ') j++
     let j2 = j
     while (j2 < len && isSeg(text[j2]!)) j2++
     while (j2 < len && text[j2] === ' ') j2++
     if (j2 >= len || text[j2] !== '.') {
-      out += text[i]
-      i++
+      out += text.slice(i, j2)
+      i = j2
       continue
     }
     j2++
@@ -337,8 +376,8 @@ function redactJwtLinear(text: string): string {
       out += '[redacted-jwt]'
       i = j3
     } else {
-      out += text[i]
-      i++
+      out += text.slice(i, j3 > i ? j3 : i + 3)
+      i = j3 > i ? j3 : i + 3
     }
   }
   return out
@@ -358,20 +397,110 @@ function redactHeaderArrayBracketBody(body: string, headerName: string): string 
 }
 
 /** R5: a run of 12–24 BIP-39 words (12/15/18/21/24) is masked. */
+function isMnemonicWs(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 0xa0
+}
+function isMnemonicLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+function isMnemonicDigit(code: number): boolean {
+  return code >= 48 && code <= 57
+}
+
 function redactMnemonics(text: string): string {
-  return text.replace(WORD_RUN_RE, (run) => {
-    const words = mnemonicWords(run)
-    const BIP39 = bip39Words()
-    // Without the wordlist, fall back to the shape alone: a valid BIP-39 length.
-    if (!BIP39) return [12, 15, 18, 21, 24].includes(words.length) ? '[redacted-mnemonic]' : run
-    // Find any window of 12+ consecutive wordlist words.
-    let streak = 0
-    for (const w of words) {
-      streak = BIP39.has(w) ? streak + 1 : 0
-      if (streak >= 12) return '[redacted-mnemonic]'
+  const BIP39 = bip39Words()
+  const wordStarts: number[] = []
+  const wordEnds: number[] = []
+  const wordVals: string[] = []
+  const len = text.length
+  let i = 0
+  while (i < len) {
+    const code = text.charCodeAt(i)
+    if (isMnemonicWs(code)) {
+      i++
+      continue
     }
-    return run
-  })
+    let k = i
+    if (isMnemonicDigit(code)) {
+      while (k < len && isMnemonicDigit(text.charCodeAt(k))) k++
+      if (k < len && (text[k] === '.' || text[k] === ')')) {
+        k++
+        let s = k
+        while (s < len && isMnemonicWs(text.charCodeAt(s))) s++
+        let w = s
+        while (w < len && isMnemonicLetter(text.charCodeAt(w))) w++
+        if (w > s && w - s >= 3 && w - s <= 8) {
+          wordStarts.push(i)
+          wordEnds.push(w)
+          wordVals.push(text.slice(s, w).toLowerCase())
+          i = w
+          continue
+        }
+      }
+    }
+    if (isMnemonicLetter(code)) {
+      let w = i
+      while (w < len && isMnemonicLetter(text.charCodeAt(w))) w++
+      if (w - i >= 3 && w - i <= 8) {
+        wordStarts.push(i)
+        wordEnds.push(w)
+        wordVals.push(text.slice(i, w).toLowerCase())
+      }
+      i = w
+      continue
+    }
+    i++
+  }
+
+  const linked = (idx: number): boolean => {
+    if (idx + 1 >= wordStarts.length) return false
+    const from = wordEnds[idx]!
+    const to = wordStarts[idx + 1]!
+    if (to <= from) return false
+    for (let p = from; p < to; p++) {
+      if (!isMnemonicWs(text.charCodeAt(p))) return false
+    }
+    return true
+  }
+
+  const shouldRedact = (fromIdx: number, toIdx: number): boolean => {
+    if (!BIP39) return [12, 15, 18, 21, 24].includes(toIdx - fromIdx + 1)
+    let streak = 0
+    for (let w = fromIdx; w <= toIdx; w++) {
+      streak = BIP39.has(wordVals[w]!) ? streak + 1 : 0
+      if (streak >= 12) return true
+    }
+    return false
+  }
+
+  const parts: string[] = []
+  let lastEmit = 0
+  const emitUpTo = (pos: number) => {
+    if (pos > lastEmit) {
+      parts.push(text.slice(lastEmit, pos))
+      lastEmit = pos
+    }
+  }
+
+  let iWord = 0
+  while (iWord < wordVals.length) {
+    let j = iWord
+    while (j + 1 < wordVals.length && linked(j) && j - iWord < 23) j++
+    const count = j - iWord + 1
+    if (count >= 12) {
+      const to = iWord + Math.min(count, 24) - 1
+      const start = wordStarts[iWord]!
+      const end = wordEnds[to]!
+      emitUpTo(start)
+      parts.push(shouldRedact(iWord, to) ? '[redacted-mnemonic]' : text.slice(start, end))
+      lastEmit = end
+      iWord = to + 1
+    } else {
+      iWord++
+    }
+  }
+  emitUpTo(len)
+  return parts.join('')
 }
 
 /**
@@ -386,117 +515,271 @@ function redactMnemonics(text: string): string {
  *  R7 idempotent, total (never throws), linear-time patterns
  * Public addresses, tx hashes and the deployment identity are not secrets.
  */
+
+function startsQuotedHeaderName(text: string, i: number, quote: '"' | "'", name: string): boolean {
+  const n = name.length
+  if (i + 1 + n + 1 > text.length) return false
+  if (text[i] !== quote || text[i + 1 + n] !== quote) return false
+  return text.slice(i + 1, i + 1 + n).toLowerCase() === name
+}
+
+function findMatchingBracket(text: string, openIdx: number): number {
+  let depth = 0
+  let inStr: '"' | "'" | null = null
+  let esc = false
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i]!
+    if (inStr) {
+      if (esc) {
+        esc = false
+        continue
+      }
+      if (ch === '\\') {
+        esc = true
+        continue
+      }
+      if (ch === inStr) inStr = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch
+      continue
+    }
+    if (ch === '[') depth++
+    else if (ch === ']') {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+/** Bounded single-pass scan for "cookie"|"set-cookie": [ ... ] (and single-quoted forms). */
+function redactQuotedCookieArrays(text: string, quote: '"' | "'"): string {
+  const names = ['set-cookie', 'cookie'] as const
+  const parts: string[] = []
+  let i = 0
+  while (i < text.length) {
+    const q = text.indexOf(quote, i)
+    if (q < 0) {
+      parts.push(text.slice(i))
+      break
+    }
+    let name: (typeof names)[number] | null = null
+    for (const candidate of names) {
+      if (startsQuotedHeaderName(text, q, quote, candidate)) {
+        name = candidate
+        break
+      }
+    }
+    if (name === null) {
+      parts.push(text.slice(i, q + 1))
+      i = q + 1
+      continue
+    }
+    const afterName = q + quote.length + name.length + quote.length
+    let j = afterName
+    while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++
+    if (text[j] !== ':') {
+      parts.push(text.slice(i, afterName))
+      i = afterName
+      continue
+    }
+    j++
+    while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++
+    if (text[j] !== '[') {
+      parts.push(text.slice(i, j))
+      i = j
+      continue
+    }
+    const close = findMatchingBracket(text, j)
+    if (close < 0) {
+      parts.push(text.slice(i))
+      break
+    }
+    const body = text.slice(j, close + 1)
+    const already = body.includes('[redacted]')
+    const rendered = already ? body : redactHeaderArrayBracketBody(body, name)
+    const mid = quote === '"' ? `:${rendered}` : `: ${rendered}`
+    const originalName = text.slice(q + 1, afterName - 1)
+    parts.push(text.slice(i, q), `${quote}${originalName}${quote}${mid}`)
+    i = close + 1
+  }
+  return parts.join('')
+}
+
 export function redactSecrets(
   text: string,
   env: Env = process.env,
-  opts: { errorContext?: boolean } = {}
+  opts: { errorContext?: boolean } = {},
+  ctx?: ScrubDeadlineCtx
 ): string {
+  const go = (name: string, work: () => string): string => (ctx ? ctx.runPass(name, work) : work())
   try {
     let out = String(text)
     // R1 (S2: unconditional, before the R4 tx-hash exemption)
-    for (const v of secretValues(env)) {
-      out = out.replace(new RegExp(escapeRegExp(v), 'gi'), '[redacted]')
-      let encoded = encodeURIComponent(v)
-      if (encoded !== v) {
-        out = out.replace(new RegExp(escapeRegExp(encoded), 'gi'), '[redacted]')
-        const double = encodeURIComponent(encoded)
-        if (double !== encoded) {
-          out = out.replace(new RegExp(escapeRegExp(double), 'gi'), '[redacted]')
+    out = go('r1_env_secrets', () => {
+      let next = out
+      for (const v of secretValues(env)) {
+        next = next.replace(new RegExp(escapeRegExp(v), 'gi'), '[redacted]')
+        let encoded = encodeURIComponent(v)
+        if (encoded !== v) {
+          next = next.replace(new RegExp(escapeRegExp(encoded), 'gi'), '[redacted]')
+          const double = encodeURIComponent(encoded)
+          if (double !== encoded) {
+            next = next.replace(new RegExp(escapeRegExp(double), 'gi'), '[redacted]')
+          }
         }
       }
-    }
+      return next
+    })
     // R2: viem's transport errors print `URL: <endpoint>` right after
     // "... request failed." or right before "Request body:".
-    out = out.replace(/(request failed\.?[ \t]*(?:\r?\n[ \t]*)+)URL:[ \t]*(?!\[redacted\])\S+/gi, '$1URL: [redacted]')
-    out = out.replace(/\bURL:[ \t]*(?!\[redacted\])\S+(?=[ \t]*\r?\n[ \t]*Request body:)/g, 'URL: [redacted]')
-    // In error text (SDK/RPC/transport messages) every `URL:` field is masked.
-    if (opts.errorContext) out = out.replace(/\bURL:[ \t]*(?!\[redacted\])\S+/g, 'URL: [redacted]')
-    // R3
-    out = out.replace(URL_RE, (u) => redactUrl(u))
+    if (/url:/i.test(out) || /request failed/i.test(out)) {
+    out = go('r2_request_failed_url', () =>
+      out.replace(/(request failed\.?[ \t]*(?:\r?\n[ \t]*)+)URL:[ \t]*(?!\[redacted\])\S+/gi, '$1URL: [redacted]')
+    )
+    out = go('r2_url_request_body', () =>
+      out.replace(/\bURL:[ \t]*(?!\[redacted\])\S+(?=[ \t]*\r?\n[ \t]*Request body:)/g, 'URL: [redacted]')
+    )
+    if (opts.errorContext) {
+      out = go('r2_url_error_context', () => out.replace(/\bURL:[ \t]*(?!\[redacted\])\S+/g, 'URL: [redacted]'))
+    }
+    }
+    if (out.includes('://') || out.includes('www.') || out.includes('WWW.')) {
+      out = go('r3_urls', () => out.replace(URL_RE, (u) => redactUrl(u)))
+    }
     // R6 (set-cookie before cookie so Set-Cookie is not treated as a cookie suffix)
-    out = out.replace(
-      SET_COOKIE_HEADER_LINE_RE,
-      (_m, name: string, sep: string, val: string) => `${name}${sep}${redactSetCookieHeaderValue(val)}`
-    )
-    out = out.replace(
-      JSON_EMBEDDED_COOKIE_LINE_RE,
-      (_m, name: string, sep: string) => `${name}${sep}[redacted]`
-    )
-    out = out.replace(
-      /(?:\r\n|\n|\r)\s*(cookie)\s*:\s*[^\r\n]*/gi,
-      (m) => m.replace(/(cookie\s*:\s*)[^\r\n]*/i, '$1[redacted]')
-    )
-    out = out.replace(
-      COOKIE_HEADER_LINE_RE,
-      (_m, name: string, sep: string) => `${name}${sep}[redacted]`
-    )
-    out = out.replace(
-      JSON_COOKIE_HEADER_ARRAY_RE,
-      (match, name: string, body: string) =>
-        body.includes('[redacted]') ? match : `"${name}":${redactHeaderArrayBracketBody(body, name)}`
-    )
-    out = out.replace(
-      SINGLE_QUOTED_COOKIE_HEADER_ARRAY_RE,
-      (match, name: string, body: string) =>
-        body.includes('[redacted]') ? match : `'${name}': ${redactHeaderArrayBracketBody(body, name)}`
-    )
-    out = out.replace(HEADER_RE, (_m, name: string, sep: string) => `${name}${sep}[redacted]`)
-    out = out.replace(USERINFO_AT_RE, (_m, user: string, _pass: string, host: string) => `${user}:[redacted]@${host}`)
-    out = out.replace(CLI_SENSITIVE_FLAG_RE, (m, val: string) => m.replace(val, '[redacted]'))
-    out = redactCliSensitiveFlagsLinear(out)
-    out = out.replace(JSON_HEADER_RE, (_m, name: string, val: string) => {
-      if (name.toLowerCase() === 'set-cookie') {
-        return `"${name}":"${redactSetCookieHeaderValue(val)}"`
-      }
-      return `"${name}":"[redacted]"`
-    })
-    out = out.replace(SINGLE_QUOTED_HEADER_RE, (_m, name: string) => `'${name}': '[redacted]'`)
-    out = out.replace(SINGLE_QUOTED_COOKIE_HEADER_RE, (_m, name: string) => `'${name}': '[redacted]'`)
-    out = out.replace(
-      SINGLE_QUOTED_SET_COOKIE_HEADER_RE,
-      (match, name: string, val: string) =>
-        val.includes('[redacted]') ? match : `'${name}': '${redactSetCookieHeaderValue(val)}'`
-    )
-    out = out.replace(BEARER_RE, 'Bearer [redacted]')
-    out = redactJwtLinear(out)
-    // R4 (whitespace-split 32-byte hex and contiguous hex64)
-    out = out.replace(SPLIT_HEX32_PAIR_RE, (match, offset: number, whole: string) =>
-      hexHashExempt(offset, whole) ? match : '[redacted-hex64]'
-    )
-    out = out.replace(SPLIT_HEX64_RE, (match, offset: number, whole: string) =>
-      hexHashExempt(offset, whole) ? match : '[redacted-hex64]'
-    )
-    out = out.replace(HEX64_RE, (match, _p, offset: number, whole: string) =>
-      hexHashExempt(offset, whole) ? match : '[redacted-hex64]'
-    )
-    // R5
-    out = redactMnemonics(out)
-    out = out.replace(COMMA_MNEMONIC_RE, (run) => {
-      const words = run.split(/\s*,\s*/).filter(Boolean).map((w) => w.toLowerCase())
-      const BIP39 = bip39Words()
-      const okLen = [12, 15, 18, 21, 24].includes(words.length)
-      if (!BIP39) return okLen ? '[redacted-mnemonic]' : run
-      let streak = 0
-      for (const w of words) {
-        streak = BIP39.has(w) ? streak + 1 : 0
-        if (streak >= 12) return '[redacted-mnemonic]'
-      }
-      return run
-    })
-    out = out.replace(JSON_ARRAY_MNEMONIC_RE, (match, inner: string) => {
-      const words = [...inner.matchAll(/"((?:\\.|[^"\\])*)"/g)].map((m) =>
-        m[1]!.replace(/\\"/g, '"').replace(/\\\\/g, '\\').toLowerCase()
+    const hasCookie = /cookie/i.test(out)
+    const hasSetCookie = /set-cookie/i.test(out)
+    const hasDq = out.includes('"')
+    const hasSq = out.includes("'")
+    const hasNonCookieHeader = /(?:authorization|proxy-authorization|x-auth-token|x-api-key|api-key|x-payment(?:-response)?|cookie2)/i.test(out)
+    if (hasSetCookie) {
+    out = go('r6_setcookie_line', () =>
+      out.replace(
+        SET_COOKIE_HEADER_LINE_RE,
+        (_m, name: string, sep: string, val: string) => `${name}${sep}${redactSetCookieHeaderValue(val)}`
       )
-      const BIP39 = bip39Words()
-      const okLen = [12, 15, 18, 21, 24].includes(words.length)
-      if (!BIP39) return okLen ? '[redacted-mnemonic]' : match
-      let streak = 0
-      for (const w of words) {
-        streak = BIP39.has(w) ? streak + 1 : 0
-        if (streak >= 12) return '[redacted-mnemonic]'
-      }
-      return match
-    })
+    )
+    }
+    out = go('r6_json_embedded_cookie', () =>
+      out.replace(
+        JSON_EMBEDDED_COOKIE_LINE_RE,
+        (_m, name: string, sep: string) => `${name}${sep}[redacted]`
+      )
+    )
+    out = go('r6_cookie_line', () =>
+      out.replace(
+        COOKIE_HEADER_LINE_RE,
+        (_m, name: string, sep: string) => `${name}${sep}[redacted]`
+      )
+    )
+    if (hasCookie) {
+      out = go('r6_cookie_arrays_dq', () => redactQuotedCookieArrays(out, '"'))
+      out = go('r6_cookie_arrays_sq', () => redactQuotedCookieArrays(out, "'"))
+    }
+    if (hasNonCookieHeader) {
+      out = go('r6_headers', () =>
+        out.replace(HEADER_RE, (_m, name: string, sep: string) => `${name}${sep}[redacted]`)
+      )
+    }
+    if (out.includes('@') && out.includes(':')) {
+      out = go('r6_userinfo', () =>
+        out.replace(USERINFO_AT_RE, (_m, user: string, _pass: string, host: string) => `${user}:[redacted]@${host}`)
+      )
+    }
+    if (out.includes('--')) {
+      out = go('r6_cli_flags', () => {
+        let next = out.replace(CLI_SENSITIVE_FLAG_RE, (m, val: string) => m.replace(val, '[redacted]'))
+        return redactCliSensitiveFlagsLinear(next)
+      })
+    }
+    if (hasDq) {
+    out = go('r6_json_headers', () =>
+      out.replace(JSON_HEADER_RE, (_m, name: string, val: string) => {
+        if (name.toLowerCase() === 'set-cookie') {
+          return `"${name}":"${redactSetCookieHeaderValue(val)}"`
+        }
+        return `"${name}":"[redacted]"`
+      })
+    )
+    }
+    if (hasSq) {
+    out = go('r6_sq_headers', () => out.replace(SINGLE_QUOTED_HEADER_RE, (_m, name: string) => `'${name}': '[redacted]'`))
+    if (hasCookie) {
+    out = go('r6_sq_cookie_header', () =>
+      out.replace(SINGLE_QUOTED_COOKIE_HEADER_RE, (_m, name: string) => `'${name}': '[redacted]'`)
+    )
+    }
+    if (hasSetCookie) {
+    out = go('r6_sq_setcookie_header', () =>
+      out.replace(
+        SINGLE_QUOTED_SET_COOKIE_HEADER_RE,
+        (match, name: string, val: string) =>
+          val.includes('[redacted]') ? match : `'${name}': '${redactSetCookieHeaderValue(val)}'`
+      )
+    )
+    }
+    }
+    if (/bearer/i.test(out)) {
+      out = go('r6_bearer', () => out.replace(BEARER_RE, 'Bearer [redacted]'))
+    }
+    out = go('r6_jwt', () => redactJwtLinear(out))
+    // R4 (whitespace-split 32-byte hex and contiguous hex64)
+    if (/[0-9a-fA-F]{16}/.test(out) || /[0-9a-fA-F]{2}(?:[ \t]+[0-9a-fA-F]{2}){7,}/.test(out)) {
+    out = go('r4_split_hex32', () =>
+      out.replace(SPLIT_HEX32_PAIR_RE, (match, offset: number, whole: string) =>
+        hexHashExempt(offset, whole) ? match : '[redacted-hex64]'
+      )
+    )
+    out = go('r4_split_hex64', () =>
+      out.replace(SPLIT_HEX64_RE, (match, offset: number, whole: string) =>
+        hexHashExempt(offset, whole) ? match : '[redacted-hex64]'
+      )
+    )
+    out = go('r4_hex64', () =>
+      out.replace(HEX64_RE, (match, _p, offset: number, whole: string) =>
+        hexHashExempt(offset, whole) ? match : '[redacted-hex64]'
+      )
+    )
+    }
+    // R5
+    out = go('r5_mnemonics', () => redactMnemonics(out))
+    if (out.includes(',')) {
+    out = go('r5_comma_mnemonic', () =>
+      out.replace(COMMA_MNEMONIC_RE, (run) => {
+        const words = run.split(/\s*,\s*/).filter(Boolean).map((w) => w.toLowerCase())
+        const BIP39 = bip39Words()
+        const okLen = [12, 15, 18, 21, 24].includes(words.length)
+        if (!BIP39) return okLen ? '[redacted-mnemonic]' : run
+        let streak = 0
+        for (const w of words) {
+          streak = BIP39.has(w) ? streak + 1 : 0
+          if (streak >= 12) return '[redacted-mnemonic]'
+        }
+        return run
+      })
+    )
+    }
+    if (out.includes('[')) {
+    out = go('r5_json_array_mnemonic', () =>
+      out.replace(JSON_ARRAY_MNEMONIC_RE, (match, inner: string) => {
+        const words = [...inner.matchAll(/"((?:\\.|[^"\\])*)"/g)].map((m) =>
+          m[1]!.replace(/\\"/g, '"').replace(/\\\\/g, '\\').toLowerCase()
+        )
+        const BIP39 = bip39Words()
+        const okLen = [12, 15, 18, 21, 24].includes(words.length)
+        if (!BIP39) return okLen ? '[redacted-mnemonic]' : match
+        let streak = 0
+        for (const w of words) {
+          streak = BIP39.has(w) ? streak + 1 : 0
+          if (streak >= 12) return '[redacted-mnemonic]'
+        }
+        return match
+      })
+    )
+    }
     return out
   } catch {
     return '[output withheld: redaction failed]'
@@ -510,19 +793,20 @@ let logRedactDepth = 0
 
 export type SafeTextOptions = { errorContext?: boolean }
 
-function scrubCore(text: string, opts: SafeTextOptions): string {
-  const masked = maskSensitiveTextFields(text)
-  return redactSecrets(masked, process.env, opts)
+function scrubCore(text: string, opts: SafeTextOptions, ctx: ScrubDeadlineCtx): string {
+  const masked = maskSensitiveTextFields(text, ctx)
+  return redactSecrets(masked, process.env, opts, ctx)
 }
 
 /** The one function every user-visible string passes through (B1 + redactSecrets). */
 export function safeText(text: string, opts: SafeTextOptions = {}): string {
-  const capped = truncateForPreScrub(String(text))
-  return runWithScrubBudget(() => scrubCore(capped, opts))
+  // Load the wordlist before the production deadline clock starts.
+  bip39Words()
+  return runScrubWithBounds(String(text), (s, ctx) => scrubCore(s, opts, ctx))
 }
 
 function utf8ByteLength(text: string): number {
-  return new TextEncoder().encode(text).length
+  return Buffer.byteLength(text, 'utf8')
 }
 
 /** stderr / console shim: fail-closed, non-reentrant, per-block size cap (same as tool guard). */
@@ -538,6 +822,7 @@ function safeTextForLogImpl(text: string): string {
       if (e instanceof ScrubBudgetExceededError) return LOG_REDACTION_WITHHELD
       return LOG_REDACTION_WITHHELD
     }
+    if (out === SCRUB_BUDGET_PLACEHOLDER) return LOG_REDACTION_WITHHELD
     if (utf8ByteLength(out) > TEXT_OUTPUT_MAX_BYTES) return LOG_REDACTION_WITHHELD
     return out
   } catch {

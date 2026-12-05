@@ -127,6 +127,20 @@
           "format": "string",
           "isSecret": false,
           "name": "NFT_CONTRACT_ADDRESS"
+        },
+        {
+          "description": "Optional. May only lower the redaction-sink input cap (UTF-8 bytes). Default 1048576. Strict decimal integer; floor 1024. A raise, non-integer, empty or negative value is ignored.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "AGENTPAY_SCRUB_CAP_BYTES"
+        },
+        {
+          "description": "Optional. May only lower the redaction-sink deadline (milliseconds). Default 250. Strict decimal integer; floor 1. A raise, non-integer, empty or negative value is ignored.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "AGENTPAY_SCRUB_DEADLINE_MS"
         }
       ]
     }

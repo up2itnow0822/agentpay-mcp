@@ -109,41 +109,118 @@ export const B1_GUARD_E2E_WIRE_FORMS = [
 
 export const B1_TOKEN_FIELD_SURVIVORS = ['tokenAddress', 'tokenId', 'tokenAmount', 'tokenSymbol'] as const
 
-const JSON_STRING_FIELD_RE = /"((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)"/g
+function isWordCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  )
+}
+
+function isKeyFirstCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+function isKeyRestCode(code: number): boolean {
+  return (
+    isWordCharCode(code) ||
+    code === 46 ||
+    code === 45 ||
+    code === 37
+  )
+}
 
 function isWordChar(ch: string): boolean {
-  return /[A-Za-z0-9_]/.test(ch)
+  return isWordCharCode(ch.charCodeAt(0))
 }
 
 function readKeyAt(text: string, start: number): { key: string; end: number } | null {
-  if (!KEY_FIRST.test(text[start] ?? '')) return null
+  if (start >= text.length || !isKeyFirstCode(text.charCodeAt(start))) return null
   let i = start + 1
-  while (i < text.length && KEY_REST.test(text[i]!)) i++
-  if (i > start + 1 || KEY_FIRST.test(text[start]!)) {
-    return { key: text.slice(start, i), end: i }
+  while (i < text.length && isKeyRestCode(text.charCodeAt(i))) i++
+  return { key: text.slice(start, i), end: i }
+}
+
+function skipWs(text: string, i: number): number {
+  while (i < text.length) {
+    const c = text.charCodeAt(i)
+    if (c !== 32 && c !== 9) break
+    i++
+  }
+  return i
+}
+
+function parseJsonString(text: string, start: number): { raw: string; end: number } | null {
+  if (text[start] !== '"') return null
+  let i = start + 1
+  while (i < text.length) {
+    const ch = text[i]!
+    if (ch === '\\') {
+      i += text[i + 1] === 'u' ? 6 : 2
+      continue
+    }
+    if (ch === '"') return { raw: text.slice(start + 1, i), end: i + 1 }
+    i++
   }
   return null
 }
 
-function skipWs(text: string, i: number): number {
-  while (i < text.length && /[ \t]/.test(text[i]!)) i++
-  return i
+function decodeJsonKey(rawKey: string): string {
+  return rawKey.replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) =>
+    String.fromCharCode(parseInt(h, 16))
+  )
 }
 
+/** Linear JSON "key":"value" walker — no length skip, no backtracking regex. */
 function maskJsonStringFields(text: string): string {
-  if (!text.includes('"') || !/"\s*:/.test(text)) return text
-  // Hostile escaped-quote runs (corpus timing): no JSON keys, skip regex pass.
-  if (text.length > 100_000 && !/"[A-Za-z]/.test(text)) return text
-  return text.replace(JSON_STRING_FIELD_RE, (match, rawKey: string, rawVal: string) => {
-    const key = rawKey.replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
-      String.fromCharCode(parseInt(h, 16))
-    )
-    if (rawVal === '[redacted]' || rawVal.startsWith('[redacted-')) return match
-    if (isR6SetCookieHeaderKey(key)) return match
-    if (!isSensitiveTextKeyName(key)) return match
-    const escapedKey = JSON.stringify(key).slice(1, -1)
-    return `"${escapedKey}":"[redacted]"`
-  })
+  if (!text.includes('"')) return text
+  const parts: string[] = []
+  let i = 0
+  const len = text.length
+  while (i < len) {
+    const q = text.indexOf('"', i)
+    if (q < 0) {
+      parts.push(text.slice(i))
+      break
+    }
+    if (q > i) parts.push(text.slice(i, q))
+    const keyParsed = parseJsonString(text, q)
+    if (!keyParsed) {
+      // No unescaped closer after this quote, so no later JSON string can start.
+      parts.push(text.slice(i))
+      break
+    }
+    let j = skipWs(text, keyParsed.end)
+    if (text[j] !== ':') {
+      parts.push(text.slice(q, keyParsed.end))
+      i = keyParsed.end
+      continue
+    }
+    j = skipWs(text, j + 1)
+    if (text[j] !== '"') {
+      parts.push(text.slice(q, j))
+      i = j
+      continue
+    }
+    const valParsed = parseJsonString(text, j)
+    if (!valParsed) {
+      parts.push(text.slice(q, j + 1))
+      i = j + 1
+      continue
+    }
+    const rawVal = valParsed.raw
+    const key = decodeJsonKey(keyParsed.raw)
+    const already = rawVal === '[redacted]' || rawVal.startsWith('[redacted-')
+    if (!already && !isR6SetCookieHeaderKey(key) && isSensitiveTextKeyName(key)) {
+      const escapedKey = JSON.stringify(key).slice(1, -1)
+      parts.push(`"${escapedKey}":"[redacted]"`)
+    } else {
+      parts.push(text.slice(q, valParsed.end))
+    }
+    i = valParsed.end
+  }
+  return parts.join('')
 }
 
 function redactSetCookieValueInline(raw: string): string {
@@ -212,92 +289,106 @@ function takeQuotedValue(text: string, start: number, quote: '"' | "'"): { value
 function maskKvFieldsLinear(text: string): string {
   const needKv = text.includes(':') || text.includes('=')
   if (!needKv) return text
-  let out = ''
+  const parts: string[] = []
   let i = 0
   const len = text.length
   while (i < len) {
     const boundary = i === 0 || !isWordChar(text[i - 1]!)
     if (!boundary) {
-      out += text[i]
+      parts.push(text[i]!)
       i++
       continue
     }
     const keyInfo = readKeyAt(text, i)
     if (!keyInfo) {
-      out += text[i]
+      parts.push(text[i]!)
       i++
       continue
     }
     let j = skipWs(text, keyInfo.end)
     if (j >= len || (text[j] !== ':' && text[j] !== '=')) {
-      out += text[i]
-      i++
+      parts.push(text.slice(i, keyInfo.end))
+      i = keyInfo.end
       continue
     }
     j++
     j = skipWs(text, j)
     if (j >= len) {
-      out += text.slice(i)
+      parts.push(text.slice(i))
       break
     }
     const rawKey = keyInfo.key
     const sepThrough = text.slice(keyInfo.end, j)
-    const norm = normalizeSensitiveKeyName(decodeWireKeyName(rawKey))
+    const shortNonSecret = rawKey.length < 4 && !rawKey.includes('%')
+    const norm = shortNonSecret ? '' : normalizeSensitiveKeyName(decodeWireKeyName(rawKey))
     let valEnd = j
     let masked = false
     if (text[j] === '"' || text[j] === "'") {
       const quoted = takeQuotedValue(text, j, text[j] as '"' | "'")
       valEnd = quoted.end
-      if (!isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
-        out += `${rawKey}${sepThrough}[redacted]`
+      if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
+        parts.push(`${rawKey}${sepThrough}[redacted]`)
         masked = true
       }
-    } else if (SENSITIVE_KV_TO_EOL.has(norm)) {
+    } else if (!shortNonSecret && SENSITIVE_KV_TO_EOL.has(norm)) {
       const beforeKey = text.slice(Math.max(0, i - 8), i)
       if (norm === 'seed' && /random\s$/i.test(beforeKey)) {
-        out += text[i]
+        parts.push(text[i]!)
         i++
         continue
       }
       const lineEnd = text.indexOf('\n', j)
       valEnd = lineEnd < 0 ? len : lineEnd
       if (!isR6SetCookieHeaderKey(rawKey)) {
-        out += `${rawKey}${sepThrough}[redacted]`
+        parts.push(`${rawKey}${sepThrough}[redacted]`)
         masked = true
       }
-    } else if (normalizeSensitiveKeyName(rawKey) === 'setcookie') {
+    } else if (!shortNonSecret && normalizeSensitiveKeyName(rawKey) === 'setcookie') {
       const lineEnd = text.indexOf('\n', j)
       valEnd = lineEnd < 0 ? len : lineEnd
-      out += maskSetCookieKeyedValue(rawKey, text.slice(j, valEnd).trimEnd(), sepThrough)
+      parts.push(maskSetCookieKeyedValue(rawKey, text.slice(j, valEnd).trimEnd(), sepThrough))
       masked = true
-    } else if (!isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
+    } else if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
       const unquoted = takeUnquotedValue(text, j)
       valEnd = unquoted.end
-      out += `${rawKey}${sepThrough}[redacted]`
+      parts.push(`${rawKey}${sepThrough}[redacted]`)
       masked = true
+    } else {
+      valEnd = takeUnquotedValue(text, j).end
     }
     if (masked) {
       i = valEnd
       continue
     }
-    out += text.slice(i, valEnd)
+    parts.push(text.slice(i, valEnd))
     i = valEnd
   }
-  return out
+  return parts.join('')
 }
 
 function maskSensitiveLines(text: string): string {
+  if (!text.includes('password') || !text.includes('[redacted]')) return text
   if (!text.includes('\n')) return maskTrailingChainedTokens(text)
-  return text
-    .split('\n')
-    .map((line) => maskTrailingChainedTokens(line))
-    .join('\n')
+  const parts: string[] = []
+  let start = 0
+  while (start <= text.length) {
+    const nl = text.indexOf('\n', start)
+    const end = nl < 0 ? text.length : nl
+    parts.push(maskTrailingChainedTokens(text.slice(start, end)))
+    if (nl < 0) break
+    start = nl + 1
+  }
+  return parts.join('\n')
 }
 
-export function maskSensitiveTextFields(text: string): string {
+export function maskSensitiveTextFields(
+  text: string,
+  ctx?: { runPass: <T>(name: string, work: () => T) => T }
+): string {
   if (!text) return text
-  let out = maskJsonStringFields(text)
-  out = maskKvFieldsLinear(out)
-  out = maskSensitiveLines(out)
+  const run = ctx?.runPass ?? ((_n: string, work: () => string) => work())
+  let out = run('maskJsonStringFields', () => maskJsonStringFields(text))
+  out = run('maskKvFieldsLinear', () => maskKvFieldsLinear(out))
+  out = run('maskSensitiveLines', () => maskSensitiveLines(out))
   return out
 }
