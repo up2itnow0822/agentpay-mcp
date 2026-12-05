@@ -176,6 +176,7 @@ which maps each finding to its repair and proving test.
 - F16: `send_payment` supports `idempotencyKey`, replays identical retries, and
   locks on an ambiguous broadcast.
 - `npm audit --omit=dev` and `npm audit` report 0 vulnerabilities.
+- Known: nested ws <8.23.0 via viem 2.57.4 (GHSA-37g9, client-side DoS on WebSocket transport). npm overrides don't propagate to consumers; until the next release, add `"overrides": {"ws": ">=8.23.0"}` in your own app.
 
 ### Added
 - `x402_quote` tool: reads an endpoint's x402 terms without paying (28 MCP
