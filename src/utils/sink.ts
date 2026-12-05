@@ -672,6 +672,7 @@ function redactJwtLinear(text: string, ctx?: ScrubDeadlineCtx): string {
   const tick = makeMidPassTick(ctx)
   const parts: string[] = []
   let i = 0
+  let copyAt = 0
   let bytes = 0
   const len = text.length
   const isSegCode = (c: number): boolean =>
@@ -683,25 +684,33 @@ function redactJwtLinear(text: string, ctx?: ScrubDeadlineCtx): string {
     const c = text.charCodeAt(at + 2) | 32
     return a === 101 && b === 121 && c === 106 // eyj
   }
-  const advance = (to: number, atBoundary: boolean): void => {
+  const skipTo = (to: number): void => {
     bytes += utf8LenRange(text, i, to)
     i = to
-    if (atBoundary) tick(bytes)
+    tick(bytes)
+  }
+  const findEyj = (from: number): number => {
+    for (let k = from; k < len; k++) {
+      const c = text.charCodeAt(k) | 32
+      if (c === 101 && startsEyj(k)) return k
+    }
+    return -1
   }
   while (i < len) {
     if (!startsEyj(i)) {
-      let k = i + 1
-      while (k < len && !startsEyj(k)) k++
-      parts.push(text.slice(i, k))
-      advance(k, true)
+      const k = findEyj(i)
+      if (k < 0) {
+        skipTo(len)
+        break
+      }
+      skipTo(k)
       continue
     }
     let j = i + 3
     while (j < len && isSegCode(text.charCodeAt(j))) j++
     while (j < len && text.charCodeAt(j) === 32) j++
     if (j >= len || text.charCodeAt(j) !== 46) {
-      parts.push(text.slice(i, j))
-      advance(j, true)
+      skipTo(j)
       continue
     }
     j++
@@ -710,8 +719,7 @@ function redactJwtLinear(text: string, ctx?: ScrubDeadlineCtx): string {
     while (j2 < len && isSegCode(text.charCodeAt(j2))) j2++
     while (j2 < len && text.charCodeAt(j2) === 32) j2++
     if (j2 >= len || text.charCodeAt(j2) !== 46) {
-      parts.push(text.slice(i, j2))
-      advance(j2, true)
+      skipTo(j2)
       continue
     }
     j2++
@@ -719,14 +727,17 @@ function redactJwtLinear(text: string, ctx?: ScrubDeadlineCtx): string {
     let j3 = j2
     while (j3 < len && isSegCode(text.charCodeAt(j3))) j3++
     if (j3 > i + 10) {
+      if (i > copyAt) parts.push(text.slice(copyAt, i))
       parts.push('[redacted-jwt]')
-      advance(j3, true)
+      skipTo(j3)
+      copyAt = i
     } else {
       const to = j3 > i ? j3 : i + 3
-      parts.push(text.slice(i, to))
-      advance(to, true)
+      skipTo(to)
     }
   }
+  if (copyAt === 0) return text
+  if (copyAt < len) parts.push(text.slice(copyAt))
   return parts.join('')
 }
 
@@ -1875,6 +1886,10 @@ function redactCommaMnemonicLinear(text: string, ctx?: ScrubDeadlineCtx): string
 }
 
 function redactJsonArrayMnemonicLinear(text: string, ctx?: ScrubDeadlineCtx): string {
+  // The scanner only redacts arrays of at least 12 JSON strings, which require
+  // a `","` (or spaced) separator. `"set-cookie":["set-cookie":[` and
+  // `[redacted]` contain '[' / '["' but no string-to-string comma.
+  if (!/"\s*,\s*"/.test(text)) return text
   const tick = makeMidPassTick(ctx)
   const BIP39 = bip39Words()
   const parts: string[] = []
@@ -2156,17 +2171,28 @@ export function redactSecrets(
       out = go('r3_urls', () => redactUrlsLinear(out, ctx))
     }
     // R6 (set-cookie before cookie so Set-Cookie is not treated as a cookie suffix)
-    const hasCookie = /cookie/i.test(out)
     const hasSetCookie = /set-cookie/i.test(out)
+    // /cookie/i also matches the syllable inside Set-Cookie. Bare Cookie
+    // headers, JSON "cookie" keys, and cookie arrays still need the cookie
+    // passes; Set-Cookie-only bodies must not pay for them (200 KB
+    // setcookie_semis / setcookie_array_open).
+    const hasBareCookie = /(?<![sS][eE][tT]-)cookie/i.test(out)
+    // Header-line Set-Cookie is `set-cookie` then optional space then : or =.
+    // JSON `"set-cookie":` has a quote between the name and colon and is
+    // handled by json_headers / cookie arrays, as at 965e559a.
+    const hasSetCookieLine = /set-cookie\s*[:=]/i.test(out)
+    const hasJsonColonString = /"\s*:\s*"/.test(out)
     const hasDq = out.includes('"')
     const hasSq = out.includes("'")
     const hasNonCookieHeader = /(?:authorization|proxy-authorization|x-auth-token|x-api-key|api-key|x-payment(?:-response)?|cookie2)/i.test(out)
-    if (hasSetCookie) {
+    if (hasSetCookieLine) {
     out = go('r6_setcookie_line', () => redactHeaderLinesLinear(out, [HTTP_HEADER_SET_COOKIE], 'set-cookie', ctx))
     }
-    if (hasCookie) {
+    if (hasBareCookie) {
     out = go('r6_json_embedded_cookie', () => redactJsonEmbeddedCookieLinear(out, ctx))
     out = go('r6_cookie_line', () => redactHeaderLinesLinear(out, [HTTP_HEADER_COOKIE_ONLY], 'cookie', ctx))
+    }
+    if ((hasBareCookie || hasSetCookie) && (hasDq || hasSq)) {
       out = go('r6_cookie_arrays_dq', () => redactQuotedCookieArrays(out, '"', ctx))
       out = go('r6_cookie_arrays_sq', () => redactQuotedCookieArrays(out, "'", ctx))
     }
@@ -2179,15 +2205,15 @@ export function redactSecrets(
     if (out.includes('--')) {
       out = go('r6_cli_flags', () => redactCliSensitiveFlagsLinear(out, ctx))
     }
-    const hasJsonHeaderName = hasNonCookieHeader || hasCookie || hasSetCookie
-    if (hasDq && hasJsonHeaderName) {
+    const hasJsonHeaderName = hasNonCookieHeader || hasBareCookie || hasSetCookie
+    if (hasDq && hasJsonHeaderName && hasJsonColonString) {
     out = go('r6_json_headers', () => redactJsonHeadersLinear(out, ctx))
     }
     if (hasSq) {
     if (hasNonCookieHeader) {
     out = go('r6_sq_headers', () => redactSingleQuotedHeadersLinear(out, HTTP_REDACT_HEADER_NAMES.filter((n) => n !== 'cookie' && n !== 'set-cookie'), 'other', ctx))
     }
-    if (hasCookie) {
+    if (hasBareCookie) {
     out = go('r6_sq_cookie_header', () => redactSingleQuotedHeadersLinear(out, [HTTP_HEADER_COOKIE_ONLY], 'cookie', ctx))
     }
     if (hasSetCookie) {
