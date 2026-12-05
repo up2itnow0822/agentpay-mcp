@@ -135,8 +135,12 @@ These boundaries matter more than the feature list:
   single redacting sink. If the UTF-8 size of the total serialized
   response is 64 KiB or more, the body is withheld: the result is
   `isError` with the redaction-guard placeholder, no raw or partial text,
-  and no scrub is attempted. A withhold after a payment keeps the payment
-  record and is not retried or re-signed. Smaller bodies are scrubbed
+  and no scrub is attempted. After a payment, the result is still `isError`
+  and adds one fixed sentence (`Payment settled. The response body was 64
+  KiB or larger and was withheld; it cannot be retrieved through
+  agentpay-mcp. Do not pay again.`) after the sanitized settlement
+  narration and before the placeholder. A withhold after a payment keeps
+  the payment record and is not retried or re-signed. Smaller bodies are scrubbed
   before they leave the process. See
   [`docs/adr/0001-withhold-untrusted-bodies-at-64kib.md`](docs/adr/0001-withhold-untrusted-bodies-at-64kib.md).
 - `send_payment`, `send_token`, `swap_tokens`, `bridge_usdc`, `create_escrow`,

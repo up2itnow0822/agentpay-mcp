@@ -52,7 +52,7 @@ import {
   type PinnedAddress,
 } from './net-guard.js'
 
-import { SCRUB_BUDGET_PLACEHOLDER, SCRUB_WITHHOLD_THRESHOLD_BYTES } from './scrub-bounds.js'
+import { SCRUB_BUDGET_PLACEHOLDER, enforceWithholdOnSize, getWithholdThresholdBytes } from './scrub-bounds.js'
 
 export { UnsafeDestinationError } from './net-guard.js'
 
@@ -422,6 +422,8 @@ export interface LimitedText {
   text: string
   truncated: boolean
   bytes: number
+  /** Present and true when the body was withheld (size or invalid UTF-8). */
+  withheld?: true
 }
 
 /**
@@ -439,7 +441,8 @@ export async function readLimitedText(
   if (!response.body) return { text: '', truncated: false, bytes: 0 }
   // W2: never read past T+1. Crossing T withholds the exact placeholder.
   // A tighter caller cap below T still truncates as before.
-  const stopAt = Math.min(maxBytes, SCRUB_WITHHOLD_THRESHOLD_BYTES + 1)
+  const T = getWithholdThresholdBytes()
+  const stopAt = Math.min(maxBytes, T + 1)
   const reader = response.body.getReader()
   const chunks: Buffer[] = []
   let bytes = 0
@@ -463,10 +466,15 @@ export async function readLimitedText(
     if (truncated) await reader.cancel().catch(() => undefined)
     reader.releaseLock()
   }
-  if (bytes >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
-    return { text: SCRUB_BUDGET_PLACEHOLDER, truncated: true, bytes: SCRUB_WITHHOLD_THRESHOLD_BYTES }
+  if (bytes >= T) {
+    return { text: SCRUB_BUDGET_PLACEHOLDER, truncated: true, bytes: T, withheld: true }
   }
   const buf = chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks)
-  return { text: buf.toString('utf8'), truncated, bytes }
+  // Size and encoding are decided on the raw bytes, before any decode (F2).
+  const gated = enforceWithholdOnSize(buf)
+  if (typeof gated === 'string') {
+    return { text: gated, truncated: true, bytes, withheld: true }
+  }
+  return { text: gated.proceed, truncated, bytes: gated.bytes }
 }
 

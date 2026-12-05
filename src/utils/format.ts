@@ -569,6 +569,37 @@ export function describeFinalUrl(
  *      (see redactDelimiters), but that pass is cosmetic; the nonce is the
  *      guarantee.
  */
+
+/** Exact paid-path sentence after trusted settlement narration (SO F1). */
+export const PAID_BODY_WITHHELD_SENTENCE =
+  'Payment settled. The response body was 64 KiB or larger and was withheld; it cannot be retrieved through agentpay-mcp. Do not pay again.'
+
+export function isWithheldUntrustedText(text: string): boolean {
+  return text === SCRUB_BUDGET_PLACEHOLDER || text === REDACTION_GUARD_ERROR_TEXT
+}
+
+/**
+ * Append a formatted untrusted body, or (when withheld) the fixed paid sentence
+ * if settled, then the exact placeholder. Callers must surface `withheld` as isError.
+ */
+export function appendUntrustedBody(
+  trusted: string,
+  body: string,
+  maxLen: number,
+  opts?: { paid?: boolean; withheld?: boolean },
+): { text: string; withheld: boolean } {
+  if (opts?.withheld || isWithheldUntrustedText(body)) {
+    const head = trusted.endsWith('\n') ? trusted : trusted + '\n'
+    const paid = opts?.paid ? PAID_BODY_WITHHELD_SENTENCE + '\n' : ''
+    return { text: head + paid + SCRUB_BUDGET_PLACEHOLDER, withheld: true }
+  }
+  const formatted = formatUntrustedBody(body, maxLen)
+  if (isWithheldUntrustedText(formatted)) {
+    return appendUntrustedBody(trusted, formatted, maxLen, { ...opts, withheld: true })
+  }
+  return { text: trusted + formatted, withheld: false }
+}
+
 export function formatUntrustedBody(body: string, maxLen: number): string {
   const gated = enforceWithholdOnSize(body)
   if (typeof gated === 'string') return gated === SCRUB_BUDGET_PLACEHOLDER ? REDACTION_GUARD_ERROR_TEXT : gated

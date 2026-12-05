@@ -16,9 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retrying; a payment may have executed. Do not retry.`). There is no
   scrub attempt, and no raw, partial, or prefix text is returned. Size is
   measured in UTF-8 bytes on the total serialized response, before any
-  scrub, and is a pinned constant (not configurable). After a payment, a
-  withhold is non-retryable and does not re-sign; the payment record is
-  kept. Bodies smaller than 64 KiB are still scrubbed by the single
+  scrub, and is a pinned constant (not configurable, and not raisable by assigning
+  to the exported copy). After a payment, the result is still `isError`:
+  the existing sanitized settlement narration (amount, recipient,
+  transaction hash), then exactly one fixed sentence (`Payment settled.
+  The response body was 64 KiB or larger and was withheld; it cannot be
+  retrieved through agentpay-mcp. Do not pay again.`), then the exact
+  placeholder. A withhold is non-retryable and does not re-sign; the
+  payment record is kept. Bodies smaller than 64 KiB are still scrubbed by the single
   redacting output sink. See `docs/adr/0001-withhold-untrusted-bodies-at-64kib.md`.
 
 ### Security

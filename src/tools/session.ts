@@ -21,6 +21,7 @@ import {
   textContent,
   formatError,
   formatUntrustedBody,
+  appendUntrustedBody,
   sanitizeUntrustedInline,
   sanitizeUntrustedUrl,
   describeFinalUrl,
@@ -398,18 +399,20 @@ async function startPaidSession(
 
   let response: Response;
   let responseText: string;
+  let responseWithheld: true | undefined;
   try {
     const result = await runClassifiedSpend(
       wallet.walletClient,
       async () => {
         const next = await paidClient.client.fetch(input.endpoint, requestInit);
-        const { text } = await readLimitedText(next);
-        return { next, text };
+        const limited = await readLimitedText(next);
+        return { next, text: limited.text, withheld: limited.withheld };
       },
       { lockAfterBroadcast: true }
     );
     response = result.next;
     responseText = result.text;
+    responseWithheld = result.withheld;
   } catch (error: unknown) {
     if (paymentMade) {
       return postSettlement(error);
@@ -442,26 +445,27 @@ async function startPaidSession(
             `HTTP 402, but no payment was completed. A 402 without a completed payment ` +
             `is not treated as a free endpoint.\n\n` +
             `📄 **402 Response Body**\n` +
-            formatUntrustedBody(responseText, 4000)
+            appendUntrustedBody('', responseText, 4000, { withheld: responseWithheld }).text
           ),
         ],
         isError: true,
       };
     }
-    return {
-      content: [
-        textContent(
-          `ℹ️ **No Payment Required**\n\n` +
-          `  Endpoint: ${sanitizeUntrustedUrl(input.endpoint)}\n` +
-          describeFinalUrl(input.endpoint, response) +
-          `  Status:   ${formatHttpStatus(response.status)}\n\n` +
-          `No x402 payment was needed. The endpoint responded without requiring payment.\n` +
-          `You do not need a session token — use x402_pay directly for free endpoints.\n\n` +
-          `📄 **Response Body**\n` +
-          formatUntrustedBody(responseText, 4000)
-        ),
-      ],
-    };
+    {
+      const unpaidHead =
+        `ℹ️ **No Payment Required**\n\n` +
+        `  Endpoint: ${sanitizeUntrustedUrl(input.endpoint)}\n` +
+        describeFinalUrl(input.endpoint, response) +
+        `  Status:   ${formatHttpStatus(response.status)}\n\n` +
+        `No x402 payment was needed. The endpoint responded without requiring payment.\n` +
+        `You do not need a session token — use x402_pay directly for free endpoints.\n\n` +
+        `📄 **Response Body**\n`;
+      const unpaid = appendUntrustedBody(unpaidHead, responseText, 4000, { withheld: responseWithheld });
+      return {
+        content: [textContent(unpaid.text)],
+        ...(unpaid.withheld ? { isError: true } : {}),
+      };
+    }
   }
 
   // ── Everything below runs after settlement: any failure locks the intent.
@@ -510,9 +514,11 @@ async function startPaidSession(
   out += `  requests to ${sanitizeUntrustedUrl(input.endpoint)} — no further payments will be made during this session.\n`;
   out += `  Check session status with \`x402_session_status\`.\n\n`;
   out += `📄 **Initial Response** (${response.status})\n`;
-  out += formatUntrustedBody(responseText, 4000);
-
-  return { content: [textContent(out)] };
+  const started = appendUntrustedBody(out, responseText, 4000, {
+    paid: true,
+    withheld: responseWithheld,
+  });
+  return { content: [textContent(started.text)], ...(started.withheld ? { isError: true } : {}) };
 }
 
 // ─── x402_session_fetch ────────────────────────────────────────────────────
@@ -683,7 +689,9 @@ export async function handleX402SessionFetch(
       endpoint: session.endpoint,
       scope: session.scope,
     }, createSafeTransport());
-    const { text: responseText } = await readLimitedText(response);
+    const fetchLimited = await readLimitedText(response);
+    const responseText = fetchLimited.text;
+    const fetchWithheld = fetchLimited.withheld;
 
     // Record the call in the session
     recordSessionCall(input.session_id);
@@ -704,7 +712,7 @@ export async function handleX402SessionFetch(
             `  • Use x402_pay for a one-time payment to this URL\n` +
             `  • Contact the API provider about x402 V2 session support\n\n` +
             `📄 **Response Body**\n` +
-            formatUntrustedBody(responseText, 2000)
+            appendUntrustedBody('', responseText, 2000, { withheld: fetchWithheld }).text
           ),
         ],
         isError: true,
@@ -724,9 +732,8 @@ export async function handleX402SessionFetch(
     out += `  Session TTL: ${Math.ceil(ttlRemaining / 60)}m remaining\n`;
     out += `  💰 No payment — session token used\n\n`;
     out += `📄 **Response Body**\n`;
-    out += formatUntrustedBody(responseText, 8000);
-
-    return { content: [textContent(out)] };
+    const fetched = appendUntrustedBody(out, responseText, 8000, { withheld: fetchWithheld });
+    return { content: [textContent(fetched.text)], ...(fetched.withheld ? { isError: true } : {}) };
   } catch (error: unknown) {
     if (error instanceof Error && error.name === 'AbortError') {
       return {

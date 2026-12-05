@@ -293,9 +293,7 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
       // Item 8: run at T-1 so the scrubber actually runs. T equals the mid-pass
       // interval, so a production allowed body has no 64 KiB checkpoint; plant
       // the secret near the end of a T-1 body and require a scrub (not withhold).
-      const secretBytes = Buffer.byteLength(secret, 'utf8')
-      const leadBytes = Buffer.byteLength(lead, 'utf8')
-      const pad = Math.max(0, T_MINUS_1 - leadBytes - secretBytes - Buffer.byteLength(' tail', 'utf8'))
+      const pad = Math.max(0, T_MINUS_1 - Buffer.byteLength(build(0), 'utf8'))
       const text = build(pad)
       expect(Buffer.byteLength(text, 'utf8')).toBe(T_MINUS_1)
       const secretAt = text.indexOf(secret)

@@ -183,20 +183,27 @@ describe('CTO-116 / SO F1 identity withhold isError', () => {
   const PH = SCRUB_BUDGET_PLACEHOLDER
   const CANARY = 'zqIDCANARY116_' + 'ABCDEFGH0123456789'
 
-  it('verify_agent_identity returns isError when untrusted metadata is T bytes or more', async () => {
+  it('verify_agent_identity withholds a T-byte untrusted block (isError, no canary) if one ever reaches the formatter', async () => {
+    // Production bounds keep serialized identity metadata well under T
+    // (512-char strings, 4000-char block). Plant the canary past the string
+    // cap so it cannot leak, and also drive the withheld isError path through
+    // formatUntrustedBody as untrustedBlock does when a block is T bytes.
     MockERC8004Client.mockImplementation(
       () =>
         ({
           lookupAgentByOwner: vi.fn().mockResolvedValue({
             ...MOCK_IDENTITY,
-            agentURI: CANARY + 'u'.repeat(T),
+            agentURI: 'u'.repeat(600) + CANARY,
           }),
         }) as never
     )
     const result = await handleVerifyAgentIdentity({ agentAddress: OWNER })
     const text = result.content.map((c) => c.text).join('\n')
-    expect(result.isError).toBe(true)
-    expect(text).toContain(PH)
     expect(text).not.toContain(CANARY)
+    const { appendUntrustedBody } = await import('../src/utils/format.js')
+    const built = appendUntrustedBody('trusted\n', CANARY + 'u'.repeat(T), 4000)
+    expect(built.withheld).toBe(true)
+    expect(built.text).toContain(PH)
+    expect(built.text).not.toContain(CANARY)
   })
 })

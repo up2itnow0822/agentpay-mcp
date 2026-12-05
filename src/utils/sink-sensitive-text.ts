@@ -37,9 +37,35 @@ const SENSITIVE_KEY_EXACT = new Set([
   'credential',
   'bearer',
   'dbpassword',
+  'token',
+  'apitoken',
+  'passwd',
+  'pwd',
+  'jwt',
+  'sessionid',
+  'otp',
 ])
 
-const SENSITIVE_KEY_SUFFIXES = ['password', 'passphrase', 'secret', 'privatekey', 'apikey'] as const
+const SENSITIVE_KEY_SUFFIXES = ['password', 'passphrase', 'secret', 'privatekey', 'apikey', 'token'] as const
+
+/** Suffix "token" would otherwise treat `tokenizer` as sensitive (SO over-redaction). */
+const SENSITIVE_KEY_SUFFIX_EXCEPTIONS = new Set([
+  'tokenizer',
+  'fromtoken',
+  'totoken',
+  'paymenttoken',
+  'buytoken',
+  'selltoken',
+  'inputtoken',
+  'outputtoken',
+  'basetoken',
+  'quotetoken',
+  'assettoken',
+  'gastoken',
+  'rewardtoken',
+  'wrappedtoken',
+  'nativetoken',
+])
 
 const SENSITIVE_KV_TO_EOL = new Set(['seed', 'mnemonic'])
 
@@ -53,8 +79,35 @@ function isR6SetCookieHeaderKey(name: string): boolean {
 
 export function isSensitiveTextKeyName(name: string): boolean {
   const normalized = normalizeSensitiveKeyName(decodeWireKeyName(name))
+  if (SENSITIVE_KEY_SUFFIX_EXCEPTIONS.has(normalized)) return false
   if (SENSITIVE_KEY_EXACT.has(normalized)) return true
   return SENSITIVE_KEY_SUFFIXES.some((suffix) => normalized.endsWith(suffix))
+}
+
+/** Bare key `token` only: ERC-20 address, 1-16 char symbol, number, object, or array is not masked. */
+export function isErc20BareTokenValue(value: string): boolean {
+  let v = value.trim()
+  if (
+    (v.startsWith('"') && v.endsWith('"') && v.length >= 2) ||
+    (v.startsWith("'") && v.endsWith("'") && v.length >= 2)
+  ) {
+    v = v.slice(1, -1)
+  }
+  if (/^0x[0-9a-fA-F]{40}$/.test(v)) return true
+  if (/^[A-Za-z0-9.]{1,16}$/.test(v)) return true
+  if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(v)) return true
+  if ((v.startsWith('{') && v.endsWith('}')) || (v.startsWith('[') && v.endsWith(']'))) return true
+  return false
+}
+
+export function isBareTokenKeyName(name: string): boolean {
+  return normalizeSensitiveKeyName(decodeWireKeyName(name)) === 'token'
+}
+
+export function shouldMaskSensitiveKeyValue(key: string, value: string): boolean {
+  if (isR6SetCookieHeaderKey(key) || !isSensitiveTextKeyName(key)) return false
+  if (isBareTokenKeyName(key) && isErc20BareTokenValue(value)) return false
+  return true
 }
 
 function decodeWireKeyName(name: string): string {
@@ -214,7 +267,7 @@ function maskJsonStringFields(text: string): string {
     const rawVal = valParsed.raw
     const key = decodeJsonKey(keyParsed.raw)
     const already = rawVal === '[redacted]' || rawVal.startsWith('[redacted-')
-    if (!already && !isR6SetCookieHeaderKey(key) && isSensitiveTextKeyName(key)) {
+    if (!already && shouldMaskSensitiveKeyValue(key, rawVal)) {
       const escapedKey = JSON.stringify(key).slice(1, -1)
       parts.push(`"${escapedKey}":"[redacted]"`)
     } else {
@@ -462,14 +515,14 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
     }
     const rawKey = keyInfo.key
     const sepThrough = text.slice(keyInfo.end, j)
-    const shortNonSecret = rawKey.length < 4 && !rawKey.includes('%')
+    const shortNonSecret = rawKey.length < 4 && !rawKey.includes('%') && !isSensitiveTextKeyName(rawKey)
     const norm = shortNonSecret ? '' : normalizeSensitiveKeyName(decodeWireKeyName(rawKey))
     let valEnd = j
     let masked = false
     if (text[j] === '"' || text[j] === "'") {
       const quoted = takeQuotedValue(text, j, text[j] as '"' | "'", progressScan)
       valEnd = quoted.end
-      if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
+      if (!shortNonSecret && shouldMaskSensitiveKeyValue(rawKey, quoted.value)) {
         parts.push(`${rawKey}${sepThrough}[redacted]`)
         masked = true
       }
@@ -490,11 +543,13 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
       valEnd = lineEnd < 0 ? len : lineEnd
       parts.push(maskSetCookieKeyedValue(rawKey, text.slice(j, valEnd).trimEnd(), sepThrough))
       masked = true
-    } else if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
+    } else if (!shortNonSecret && isSensitiveTextKeyName(rawKey)) {
       const unquoted = takeUnquotedValue(text, j)
       valEnd = unquoted.end
-      parts.push(`${rawKey}${sepThrough}[redacted]`)
-      masked = true
+      if (shouldMaskSensitiveKeyValue(rawKey, unquoted.value)) {
+        parts.push(`${rawKey}${sepThrough}[redacted]`)
+        masked = true
+      }
     } else {
       valEnd = takeUnquotedValue(text, j).end
     }
@@ -526,12 +581,12 @@ function tryJsonStringPair(
   const rawVal = valParsed.raw
   const rawKey = keyParsed.raw
   // Keys shorter than 4 with no escapes match the KV shortNonSecret rule.
-  if (rawKey.length < 4 && !rawKey.includes('\\') && !rawKey.includes('%')) {
+  if (rawKey.length < 4 && !rawKey.includes('\\') && !rawKey.includes('%') && !isSensitiveTextKeyName(rawKey)) {
     return { end: valParsed.end, out: null }
   }
   const key = decodeJsonKey(rawKey)
   const already = rawVal === '[redacted]' || rawVal.startsWith('[redacted-')
-  if (!already && !isR6SetCookieHeaderKey(key) && isSensitiveTextKeyName(key)) {
+  if (!already && shouldMaskSensitiveKeyValue(key, rawVal)) {
     const escapedKey = JSON.stringify(key).slice(1, -1)
     return { end: valParsed.end, out: `"${escapedKey}":"[redacted]"` }
   }
@@ -638,14 +693,14 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
     }
     const rawKey = keyInfo.key
     const sepThrough = text.slice(keyInfo.end, j)
-    const shortNonSecret = rawKey.length < 4 && !rawKey.includes('%')
+    const shortNonSecret = rawKey.length < 4 && !rawKey.includes('%') && !isSensitiveTextKeyName(rawKey)
     const norm = shortNonSecret ? '' : normalizeSensitiveKeyName(decodeWireKeyName(rawKey))
     let valEnd = j
     let masked: string | null = null
     if (text[j] === '"' || text[j] === "'") {
       const quoted = takeQuotedValue(text, j, text[j] as '"' | "'", progressScan)
       valEnd = quoted.end
-      if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
+      if (!shortNonSecret && shouldMaskSensitiveKeyValue(rawKey, quoted.value)) {
         masked = `${rawKey}${sepThrough}[redacted]`
       }
     } else if (!shortNonSecret && SENSITIVE_KV_TO_EOL.has(norm)) {
@@ -662,10 +717,12 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
       const lineEnd = text.indexOf('\n', j)
       valEnd = lineEnd < 0 ? len : lineEnd
       masked = maskSetCookieKeyedValue(rawKey, text.slice(j, valEnd).trimEnd(), sepThrough)
-    } else if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
+    } else if (!shortNonSecret && isSensitiveTextKeyName(rawKey)) {
       const unquoted = takeUnquotedValue(text, j)
       valEnd = unquoted.end
-      masked = `${rawKey}${sepThrough}[redacted]`
+      if (shouldMaskSensitiveKeyValue(rawKey, unquoted.value)) {
+        masked = `${rawKey}${sepThrough}[redacted]`
+      }
     } else {
       valEnd = takeUnquotedValue(text, j).end
     }

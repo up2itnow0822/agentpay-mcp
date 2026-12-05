@@ -96,7 +96,12 @@ export let lastMidPassCheckOffsets: number[] = []
  * Pinned withhold threshold T (64 KiB). Not configurable in 5.0.0: env must
  * not raise or lower it. Measured in UTF-8 bytes before any scrub or decode.
  */
-export const SCRUB_WITHHOLD_THRESHOLD_BYTES = 65_536
+/** Pinned gate. Internal reads use this binding; the export is a copy (F5). */
+const WITHHOLD_THRESHOLD_BYTES = 65_536
+export const SCRUB_WITHHOLD_THRESHOLD_BYTES = WITHHOLD_THRESHOLD_BYTES
+export function getWithholdThresholdBytes(): number {
+  return WITHHOLD_THRESHOLD_BYTES
+}
 
 /** Set when a scrub callback actually runs; false on the withhold-on-size / cap / encode paths. */
 export let lastScrubInvoked = false
@@ -144,7 +149,7 @@ export function enforceWithholdOnSize(
   if (typeof input !== 'string') {
     const buf = Buffer.isBuffer(input) ? input : Buffer.from(input)
     // Size before decode: bodies of T or more are withheld immediately (B1 10 ms).
-    if (buf.length >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+    if (buf.length >= WITHHOLD_THRESHOLD_BYTES) {
       lastWithholdReason = 'size'
       emitScrubBudgetExceeded()
       return SCRUB_BUDGET_PLACEHOLDER
@@ -165,7 +170,7 @@ export function enforceWithholdOnSize(
   // JS string length is a lower bound on UTF-8 byte length, so length >= T
   // implies bytes >= T. Withhold without a scan or decode (measure before
   // scrub/regex/decode; B1 10 ms).
-  if (input.length >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+  if (input.length >= WITHHOLD_THRESHOLD_BYTES) {
     lastWithholdReason = 'size'
     emitScrubBudgetExceeded()
     return SCRUB_BUDGET_PLACEHOLDER
@@ -176,7 +181,7 @@ export function enforceWithholdOnSize(
     return SCRUB_BUDGET_PLACEHOLDER
   }
   const bytes = Buffer.byteLength(input, 'utf8')
-  if (bytes >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+  if (bytes >= WITHHOLD_THRESHOLD_BYTES) {
     lastWithholdReason = 'size'
     emitScrubBudgetExceeded()
     return SCRUB_BUDGET_PLACEHOLDER
@@ -186,10 +191,12 @@ export function enforceWithholdOnSize(
 
 /** Capped JSON size: returns 'overflow' without allocating a >= limit serialization (W2). */
 export function jsonByteLengthCapped(value: unknown, limit: number): number | 'overflow' {
+  // A raised export must not lift the gate: never allow a limit above T (F4, F5).
+  const cap = Math.min(limit, WITHHOLD_THRESHOLD_BYTES)
   let bytes = 0
   const add = (s: string): boolean => {
     bytes += Buffer.byteLength(s, 'utf8')
-    return bytes <= limit
+    return bytes < cap
   }
   const seen = new WeakSet<object>()
   const walk = (v: unknown): boolean => {
@@ -243,7 +250,7 @@ export async function readUntrustedStream(stream: ReadableStream<Uint8Array>): P
   const reader = stream.getReader()
   const chunks: Buffer[] = []
   let bytes = 0
-  const stopAt = SCRUB_WITHHOLD_THRESHOLD_BYTES + 1
+  const stopAt = WITHHOLD_THRESHOLD_BYTES + 1
   try {
     for (;;) {
       const { done, value } = await reader.read()

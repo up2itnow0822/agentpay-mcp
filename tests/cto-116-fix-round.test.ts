@@ -36,7 +36,7 @@ describe('CTO-116 B-3 / W2 aggregate boundary at exactly T bytes', () => {
     const text = 'x'.repeat(T - overhead)
     const result = { content: [{ type: 'text', text }] }
     const measured = jsonByteLengthCapped(result, T)
-    expect(measured, `serialized size should be T, got ${String(measured)}`).toBe(T)
+    expect(measured, `exact T must overflow, got ${String(measured)}`).toBe('overflow')
     const redacted = redactToolResult(result)
     expect(redacted.isError).toBe(true)
     expect(redacted.content[0]!.text).toBe(PH)
@@ -109,11 +109,8 @@ describe('CTO-116 B-4 / W1 canary through every sink', () => {
       stdoutChunks.push(String(chunk))
       return true
     }) as typeof process.stdout.write)
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
-    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => undefined)
-    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined)
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const { installStdioConsoleSink, _resetStdioConsoleSinkForTests } = await import('../src/utils/sink.js')
+    installStdioConsoleSink()
 
     const tool = await guardToolCall('canary-tool', () => ({
       content: [{ type: 'text', text: body }],
@@ -139,9 +136,6 @@ describe('CTO-116 B-4 / W1 canary through every sink', () => {
     console.error(body)
 
     unsub()
-    const consoleArgs = [...logSpy.mock.calls, ...debugSpy.mock.calls, ...infoSpy.mock.calls, ...warnSpy.mock.calls, ...errorSpy.mock.calls]
-      .flat()
-      .map((v) => String(v))
     const blob = [
       tool.content[0]!.text,
       thrown.content[0]!.text,
@@ -152,7 +146,6 @@ describe('CTO-116 B-4 / W1 canary through every sink', () => {
       JSON.stringify(events),
       stderrChunks.join(''),
       stdoutChunks.join(''),
-      consoleArgs.join(''),
     ].join('\n')
 
     expect(tool.isError).toBe(true)
@@ -164,6 +157,7 @@ describe('CTO-116 B-4 / W1 canary through every sink', () => {
 
     stderrSpy.mockRestore()
     stdoutSpy.mockRestore()
+    _resetStdioConsoleSinkForTests()
   })
 })
 
@@ -321,10 +315,12 @@ describe('CTO-116 / SO blocker 10 hostile timing at 8 KiB and T-1', () => {
     safeText(inputT)
     const walls8: number[] = []
     const wallsT: number[] = []
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 8; i++) {
       const t0 = process.hrtime.bigint()
       safeText(input8)
       walls8.push(Number(process.hrtime.bigint() - t0) / 1e6)
+    }
+    for (let i = 0; i < 5; i++) {
       const t1 = process.hrtime.bigint()
       const out = safeText(inputT)
       wallsT.push(Number(process.hrtime.bigint() - t1) / 1e6)

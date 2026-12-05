@@ -9,13 +9,14 @@
 import { format } from 'node:util'
 import * as viemAccounts from 'viem/accounts'
 import { runScrubWithBounds, ScrubBudgetExceededError } from './scrub-pipeline.js'
-import { maskSensitiveTextFields } from './sink-sensitive-text.js'
+import { isBareTokenKeyName, isErc20BareTokenValue, maskSensitiveTextFields } from './sink-sensitive-text.js'
 import {
   REDACTION_GUARD_ERROR_TEXT,
   SCRUB_BUDGET_PLACEHOLDER,
   SCRUB_MID_PASS_CHECK_BYTES,
   TEXT_OUTPUT_MAX_BYTES,
   enforceWithholdOnSize,
+  getWithholdThresholdBytes,
   type ScrubDeadlineCtx,
 } from './scrub-bounds.js'
 
@@ -52,7 +53,7 @@ const SECRET_ENV_NAME =
 const ALWAYS_SECRET_ENV = ['RPC_URL', 'AGENT_PRIVATE_KEY']
 const MIN_SECRET_LEN = 8
 const SECRET_QUERY_PARAM =
-  /^(key|apikey|api_key|api-key|x-api-key|api_key|token|access[-_]?token|client[-_]?secret|auth|secret|password|signature|sig|credentials)$/i
+  /^(key|api[-_]?key|x-api-key|token|api[-_]?token|access[-_]?token|auth[-_]?token|refresh[-_]?token|session[-_]?token|id[-_]?token|bearer[-_]?token|client[-_]?secret|auth|secret|password|passwd|pwd|jwt|sessionid|otp|signature|sig|credentials)$/i
 const HASH_LABEL_LOOKBACK = 40
 
 function escapeRegExp(s: string): string {
@@ -128,6 +129,7 @@ const HTTP_REDACT_HEADER_NAMES = [
   'cookie',
   'cookie2',
   'set-cookie',
+  'token',
 ] as const
 const HTTP_HEADER_NAME_ALT = HTTP_REDACT_HEADER_NAMES.join('|')
 const HTTP_HEADER_COOKIE_ONLY = 'cookie'
@@ -153,7 +155,7 @@ const HEADER_RE = new RegExp(
   'gi'
 )
 const CLI_SENSITIVE_FLAG_RE =
-  /\B--(?:access[-_]?token|api[-_]?key|client[-_]?secret|password|secret|x[-_]?api[-_]?key)(?:=|\s+)([^\s"'`,]+)/gi
+  /\B--(?:access[-_]?token|api[-_]?key|client[-_]?secret|password|secret|x[-_]?api[-_]?key|token)(?:=|\s+)([^\s"'`,]+)/gi
 const JSON_HEADER_RE = new RegExp(
   `"(${HTTP_HEADER_NAME_ALT})"\\s*:\\s*"([^"]*)"`,
   'gi'
@@ -585,6 +587,7 @@ function redactCliSensitiveFlagsLinear(text: string, ctx?: ScrubDeadlineCtx): st
     '--secret',
     '--x-api-key',
     '--x_api_key',
+    '--token',
   ] as const
   const nextAt: number[] = flags.map(() => 0)
   const tick = makeMidPassTick(ctx)
@@ -658,8 +661,14 @@ function redactCliSensitiveFlagsLinear(text: string, ctx?: ScrubDeadlineCtx): st
     let valEnd = valStart
     while (valEnd < text.length && !isValStop(text.charCodeAt(valEnd))) valEnd++
     if (valEnd > valStart) {
-      parts.push(text.slice(i, valStart), '[redacted]')
-      advance(valEnd)
+      const rawVal = text.slice(valStart, valEnd)
+      if (bestFlag === '--token' && isErc20BareTokenValue(rawVal)) {
+        parts.push(text.slice(i, valEnd))
+        advance(valEnd)
+      } else {
+        parts.push(text.slice(i, valStart), '[redacted]')
+        advance(valEnd)
+      }
     } else {
       parts.push(text.slice(i, best + bestFlag.length))
       advance(best + bestFlag.length)
@@ -1276,6 +1285,8 @@ function redactHeaderLinesLinear(
     }
     if (kind === 'set-cookie') {
       parts.push(`${nameSlice}${sepSlice}${redactSetCookieHeaderValue(val, ctx)}`)
+    } else if (isBareTokenKeyName(nameSlice) && isErc20BareTokenValue(val)) {
+      parts.push(`${nameSlice}${sepSlice}${val}`)
     } else {
       parts.push(`${nameSlice}${sepSlice}[redacted]`)
     }
@@ -1413,6 +1424,8 @@ function redactJsonHeadersLinear(text: string, ctx?: ScrubDeadlineCtx): string {
     }
     if (nameSlice.toLowerCase() === 'set-cookie') {
       parts.push(`"${nameSlice}":"${redactSetCookieHeaderValue(val, ctx)}"`)
+    } else if (isBareTokenKeyName(nameSlice) && isErc20BareTokenValue(val)) {
+      parts.push(`"${nameSlice}":"${val}"`)
     } else {
       parts.push(`"${nameSlice}":"[redacted]"`)
     }
@@ -1521,9 +1534,128 @@ function redactSingleQuotedHeadersLinear(
       bytes += utf8LenRange(text, i, q)
       i = q
     }
-    parts.push(`'${nameSlice}': '[redacted]'`)
+    const sqVal = text.slice(j + 1, valEnd)
+    if (isBareTokenKeyName(nameSlice) && isErc20BareTokenValue(sqVal)) {
+      parts.push(text.slice(q, valEnd + 1))
+    } else {
+      parts.push(`'${nameSlice}': '[redacted]'`)
+    }
     advance(valEnd + 1, true)
   }
+  return parts.join('')
+}
+
+
+function isLeftSecretBoundary(text: string, at: number): boolean {
+  if (at <= 0) return true
+  const c = text.charCodeAt(at - 1)
+  return !(
+    (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 95
+  )
+}
+
+function takeCharsetRun(
+  text: string,
+  start: number,
+  ok: (c: number) => boolean,
+  min: number,
+  max: number
+): number | null {
+  const cap = Math.min(text.length, start + max)
+  let j = start
+  while (j < cap && ok(text.charCodeAt(j))) j++
+  if (j - start >= min) return j
+  return null
+}
+
+const isAlnumChar = (c: number): boolean =>
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+const isAlnumUnderscoreChar = (c: number): boolean => isAlnumChar(c) || c === 95
+const isAlnumUnderscoreHyphenChar = (c: number): boolean => isAlnumUnderscoreChar(c) || c === 45
+const isAlnumHyphenChar = (c: number): boolean => isAlnumChar(c) || c === 45
+const isAkiaRestChar = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+
+/** Prefix-anchored, left-bounded, bounded-quantifier well-known secret patterns (SO blocker 10). */
+function matchWellKnownSecretPrefix(text: string, i: number): number | null {
+  const len = text.length
+  if (i + 4 <= len && text[i] === 'g' && text[i + 1] === 'h' && text[i + 3] === '_') {
+    const k = text[i + 2]
+    if (k === 'p' || k === 'o' || k === 'u' || k === 's' || k === 'r') {
+      return takeCharsetRun(text, i + 4, isAlnumChar, 36, 255)
+    }
+  }
+  if (text.startsWith('github_pat_', i)) {
+    return takeCharsetRun(text, i + 11, isAlnumUnderscoreChar, 22, 255)
+  }
+  if (text.startsWith('glpat-', i)) {
+    return takeCharsetRun(text, i + 6, isAlnumUnderscoreHyphenChar, 20, 64)
+  }
+  if (text.startsWith('npm_', i)) {
+    return takeCharsetRun(text, i + 4, isAlnumChar, 36, 36)
+  }
+  if (text.startsWith('sk_live_', i) || text.startsWith('sk_test_', i)) {
+    return takeCharsetRun(text, i + 8, isAlnumChar, 16, 128)
+  }
+  if (i + 5 <= len && text.startsWith('xox', i) && text[i + 4] === '-') {
+    const k = text[i + 3]
+    if (k === 'a' || k === 'b' || k === 'p' || k === 'o' || k === 's' || k === 'r') {
+      return takeCharsetRun(text, i + 5, isAlnumHyphenChar, 10, 200)
+    }
+  }
+  if (text.startsWith('AKIA', i)) {
+    return takeCharsetRun(text, i + 4, isAkiaRestChar, 16, 16)
+  }
+  return null
+}
+
+function redactWellKnownSecretPrefixesLinear(text: string, ctx?: ScrubDeadlineCtx): string {
+  if (
+    !text.includes('gh') &&
+    !text.includes('github_pat_') &&
+    !text.includes('glpat-') &&
+    !text.includes('npm_') &&
+    !text.includes('sk_live_') &&
+    !text.includes('sk_test_') &&
+    !text.includes('xox') &&
+    !text.includes('AKIA')
+  ) {
+    return text
+  }
+  const tick = makeMidPassTick(ctx)
+  const parts: string[] = []
+  let copyAt = 0
+  let i = 0
+  let bytes = 0
+  const len = text.length
+  const consumeTo = (to: number): void => {
+    bytes += utf8LenRange(text, i, to)
+    i = to
+    tick(bytes)
+  }
+  while (i < len) {
+    if (!isLeftSecretBoundary(text, i)) {
+      i++
+      continue
+    }
+    const end = matchWellKnownSecretPrefix(text, i)
+    if (end !== null) {
+      parts.push(text.slice(copyAt, i), '[redacted]')
+      consumeTo(end)
+      copyAt = end
+      continue
+    }
+    i++
+    if ((i - copyAt) >= 65536) {
+      bytes += utf8LenRange(text, copyAt, i)
+      tick(bytes)
+      // keep scanning; don't copy yet
+    }
+  }
+  if (copyAt === 0 && parts.length === 0) return text
+  parts.push(text.slice(copyAt))
   return parts.join('')
 }
 
@@ -2224,6 +2356,7 @@ export function redactSecrets(
     if (/bearer/i.test(out)) {
       out = go('r6_bearer', () => redactBearerLinear(out, ctx))
     }
+    out = go('r_well_known_prefixes', () => redactWellKnownSecretPrefixesLinear(out, ctx))
     out = go('r6_jwt', () => redactJwtLinear(out, ctx))
     // R4 (whitespace-split 32-byte hex and contiguous hex64)
     if (/[0-9a-fA-F]{16}/.test(out) || /[0-9a-fA-F]{2}(?:[ \t]+[0-9a-fA-F]{2}){7,}/.test(out)) {
@@ -2364,11 +2497,42 @@ let stdioConsoleSinkInstalled = false
  * protocol mode every level goes to stderr via {@link safeErrorText}; otherwise
  * warn/error stay on stderr and log/info/debug on stdout (still redacted).
  */
+
+function untrustedArgMustWithhold(value: unknown, seen: WeakSet<object>, remaining: { n: number }): boolean {
+  if (remaining.n <= 0) return true
+  remaining.n--
+  if (typeof value === 'string') {
+    const T = getWithholdThresholdBytes()
+    return value.length >= T || Buffer.byteLength(value, 'utf8') >= T
+  }
+  if (typeof value !== 'object' || value === null) return false
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+    return value.length >= getWithholdThresholdBytes()
+  }
+  if (seen.has(value)) return false
+  seen.add(value)
+  if (value instanceof Error) {
+    return untrustedArgMustWithhold(value.message, seen, remaining) || untrustedArgMustWithhold(value.stack ?? '', seen, remaining)
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (untrustedArgMustWithhold(item, seen, remaining)) return true
+    }
+    return false
+  }
+  for (const item of Object.values(value as Record<string, unknown>)) {
+    if (untrustedArgMustWithhold(item, seen, remaining)) return true
+  }
+  return false
+}
+
 export function installStdioConsoleSink(): void {
   if (stdioConsoleSinkInstalled) return
   stdioConsoleSinkInstalled = true
   const forward = (level: ConsoleLevel, args: unknown[]): void => {
-    const line = format(...args)
+    const line = untrustedArgMustWithhold(args, new WeakSet(), { n: 64 })
+      ? SCRUB_BUDGET_PLACEHOLDER
+      : format(...args)
     if (stdioProtocolMode) {
       process.stderr.write(REDACTION_LOG_ENTRY.redact(line) + '\n') // output-sink-allow: stdio console shim; same rules as logErr
       return

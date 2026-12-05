@@ -6,8 +6,8 @@ import { formatError, sanitizeUntrustedInline } from './format.js'
 import {
   REDACTION_GUARD_ERROR_TEXT,
   TEXT_OUTPUT_MAX_BYTES,
-  SCRUB_WITHHOLD_THRESHOLD_BYTES,
   enforceWithholdOnSize,
+  getWithholdThresholdBytes,
   jsonByteLengthCapped,
 } from './scrub-bounds.js'
 import * as bounds from './scrub-bounds.js'
@@ -52,7 +52,7 @@ function readTextBlock(block: unknown): string {
 }
 
 export function redactToolResult(result: unknown): ToolResult {
-  const sized = jsonByteLengthCapped(result, SCRUB_WITHHOLD_THRESHOLD_BYTES)
+  const sized = jsonByteLengthCapped(result, getWithholdThresholdBytes())
   if (sized === 'overflow') {
     bounds.setLastScrubInvoked(false)
     return withholdToolResult('scrub-budget')
@@ -77,9 +77,9 @@ export function redactToolResult(result: unknown): ToolResult {
       }
     }
   }
-  if (incomingBytes >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+  if (incomingBytes >= getWithholdThresholdBytes()) {
     bounds.setLastScrubInvoked(false)
-    void enforceWithholdOnSize('x'.repeat(SCRUB_WITHHOLD_THRESHOLD_BYTES))
+    void enforceWithholdOnSize('x'.repeat(getWithholdThresholdBytes()))
     return withholdToolResult('scrub-budget')
   }
   const textBlocks: Array<{ type: 'text'; text: string }> = []
