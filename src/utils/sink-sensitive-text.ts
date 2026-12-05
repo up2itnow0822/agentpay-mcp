@@ -223,20 +223,80 @@ function maskJsonStringFields(text: string): string {
   return parts.join('')
 }
 
+
+const SET_COOKIE_ATTR_INLINE = /^(?:Path|Domain|Expires|Max-Age|SameSite)$/i
+const SET_COOKIE_FLAG_INLINE = /^(?:HttpOnly|Secure)$/i
+
+function redactUniformCookiePairsInline(raw: string): string | null {
+  const n = raw.length
+  let i = 0
+  while (i < n && (raw.charCodeAt(i) === 32 || raw.charCodeAt(i) === 9 || raw[i] === ';')) i++
+  if (i >= n) return null
+  const firstStart = i
+  while (i < n && raw[i] !== ';') i++
+  const first = raw.slice(firstStart, i).trim()
+  const eq = first.indexOf('=')
+  if (eq < 0) return null
+  const name = first.slice(0, eq).trim()
+  if (!name || SET_COOKIE_ATTR_INLINE.test(name) || SET_COOKIE_FLAG_INLINE.test(name)) return null
+  let count = 1
+  while (i < n) {
+    while (i < n && (raw.charCodeAt(i) === 32 || raw.charCodeAt(i) === 9 || raw[i] === ';')) i++
+    if (i >= n) break
+    const start = i
+    while (i < n && raw[i] !== ';') i++
+    const seg = raw.slice(start, i).trim()
+    if (!seg) continue
+    const e = seg.indexOf('=')
+    if (e < 0) return null
+    if (seg.slice(0, e).trim() !== name) return null
+    count++
+  }
+  // Second pass: keep the already-masked string (no 1MiB rebuild).
+  if (first.slice(eq + 1).trim() === '[redacted]') {
+    let allMasked = true
+    // We already verified every later segment is name=...; check values.
+    // Re-scan values only; cheap compared to allocating the output again.
+    let j = firstStart
+    let k = 0
+    while (k < count) {
+      while (j < n && (raw.charCodeAt(j) === 32 || raw.charCodeAt(j) === 9 || raw[j] === ';')) j++
+      const s = j
+      while (j < n && raw[j] !== ';') j++
+      const seg = raw.slice(s, j).trim()
+      if (!seg) continue
+      if (seg.slice(seg.indexOf('=') + 1) !== '[redacted]') { allMasked = false; break }
+      k++
+    }
+    if (allMasked) return raw
+  }
+  const unit = `${name}=[redacted]`
+  return count === 1 ? unit : (unit + '; ').repeat(count - 1) + unit
+}
+
 function redactSetCookieValueInline(raw: string): string {
-  const parts = raw.split(';')
-  if (parts.length === 0) return '[redacted]'
-  const out: string[] = []
-  const first = parts[0]!.trim()
-  const firstEq = first.indexOf('=')
-  if (firstEq >= 0) out.push(`${first.slice(0, firstEq).trim()}=[redacted]`)
-  else out.push('[redacted]')
+  const uniform = raw.includes(',') ? null : redactUniformCookiePairsInline(raw)
+  if (uniform !== null) return uniform
   const SET_COOKIE_ATTR = /^(?:Path|Domain|Expires|Max-Age|SameSite)$/i
   const SET_COOKIE_FLAG = /^(?:HttpOnly|Secure)$/i
-  for (let i = 1; i < parts.length; i++) {
-    const seg = parts[i]!.trim()
+  const out: string[] = []
+  let i = 0
+  const n = raw.length
+  let first = true
+  while (i < n) {
+    while (i < n && (raw.charCodeAt(i) === 32 || raw.charCodeAt(i) === 9 || raw[i] === ';')) i++
+    if (i >= n) break
+    const start = i
+    while (i < n && raw[i] !== ';') i++
+    const seg = raw.slice(start, i).trim()
     if (!seg) continue
     const eq = seg.indexOf('=')
+    if (first) {
+      first = false
+      if (eq >= 0) out.push(`${seg.slice(0, eq).trim()}=[redacted]`)
+      else out.push('[redacted]')
+      continue
+    }
     if (eq < 0) {
       out.push(SET_COOKIE_FLAG.test(seg) ? seg : '[redacted]')
       continue
@@ -246,7 +306,7 @@ function redactSetCookieValueInline(raw: string): string {
     if (SET_COOKIE_ATTR.test(name)) out.push(`${name}=${val}`)
     else out.push(`${name}=[redacted]`)
   }
-  return out.join('; ')
+  return out.length === 0 ? '[redacted]' : out.join('; ')
 }
 
 function maskSetCookieKeyedValue(rawKey: string, rawVal: string, sepThrough: string): string {

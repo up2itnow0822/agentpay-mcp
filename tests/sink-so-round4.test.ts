@@ -299,6 +299,7 @@ describe('SO round 4 B3 single-pass bound', () => {
     let slowestMs = 0
     for (const [name, gen] of Object.entries(CASES)) {
       const input = gen(MIB1).slice(0, MIB1)
+      safeText(input) // warmup so the recorded pass is not the cold JIT
       safeText(input)
       for (const row of scrubBounds.lastScrubPassTimings) {
         if (row.ms > slowestMs) {
