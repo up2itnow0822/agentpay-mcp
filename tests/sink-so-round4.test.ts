@@ -114,6 +114,140 @@ function elapsedMs(fn: () => void): number {
   return Number(process.hrtime.bigint() - t) / 1e6
 }
 
+const KB128 = 128 * 1024
+const MID_PASS_CHECK = 64 * 1024
+const LINEARITY_MAX_RATIO = 12
+
+type BoundsExt = {
+  lastScrubCheckKind?: 'boundary' | 'mid-pass'
+  lastMidPassCheckOffsets?: number[]
+  SCRUB_MID_PASS_CHECK_BYTES?: number
+  subscribeScrubBudgetEvents?: (listener: (event: { type: string }) => void) => () => void
+  _setScrubNowForTests?: (fn?: () => bigint) => void
+}
+
+function median(xs: number[]): number {
+  const s = [...xs].sort((a, b) => a - b)
+  const mid = Math.floor(s.length / 2)
+  return s.length % 2 === 0 ? (s[mid - 1]! + s[mid]!) / 2 : s[mid]!
+}
+
+describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', () => {
+  afterEach(() => {
+    const reset = (scrubBounds as BoundsExt)._setScrubNowForTests
+    reset?.(undefined)
+    vi.restoreAllMocks()
+  })
+
+  it('injected clock that trips mid-pass returns exactly the placeholder and a body-free event', () => {
+    const ext = scrubBounds as BoundsExt
+    const setNow = ext._setScrubNowForTests
+    expect(typeof setNow).toBe('function')
+    const events: Array<{ type: string }> = []
+    const unsub = ext.subscribeScrubBudgetEvents?.((e) => events.push(e))
+    setNow!(() => (ext.lastScrubCheckKind === 'mid-pass' ? 1_000_000_000n : 0n))
+    const secret = 'zqMIDPASS0123456789ABCDEF'
+    // Cross at least one 64 KiB check point inside the KV scanner.
+    const unit = `password=${secret}\n`
+    const input = unit.repeat(Math.ceil((MID_PASS_CHECK * 2) / unit.length))
+    expect(Buffer.byteLength(input, 'utf8')).toBeGreaterThan(MID_PASS_CHECK)
+    const out = safeText(input)
+    unsub?.()
+    expect(out).toBe(placeholder())
+    expect(out).not.toContain(secret)
+    expect(events.some((e) => e.type === 'scrub_budget_exceeded')).toBe(true)
+    expect(JSON.stringify(events)).not.toContain(secret)
+  })
+
+  it('slowest pass is linear: t(1 MiB)/t(128 KiB) <= 12 for every SO shape (median of 5)', { timeout: 180_000 }, () => {
+    const ratios: Array<{ name: string; pass: string; ratio: number; t128: number; t1m: number }> = []
+    for (const [name, gen] of Object.entries(CASES)) {
+      const input128 = gen(KB128).slice(0, KB128)
+      const input1m = gen(MIB1).slice(0, MIB1)
+      safeText(input128)
+      safeText(input1m)
+      const samples128 = new Map<string, number[]>()
+      const samples1m = new Map<string, number[]>()
+      const push = (into: Map<string, number[]>, rows: typeof scrubBounds.lastScrubPassTimings) => {
+        for (const t of rows) {
+          const arr = into.get(t.name) ?? []
+          arr.push(t.ms)
+          into.set(t.name, arr)
+        }
+      }
+      for (let r = 0; r < 5; r++) {
+        safeText(input128)
+        push(samples128, scrubBounds.lastScrubPassTimings)
+        safeText(input1m)
+        push(samples1m, scrubBounds.lastScrubPassTimings)
+      }
+      expect(samples1m.size, `${name} produced no pass timings`).toBeGreaterThan(0)
+      let slowestName = ''
+      let t1m = -1
+      for (const [pass, xs] of samples1m) {
+        const med = median(xs)
+        if (med > t1m) {
+          t1m = med
+          slowestName = pass
+        }
+      }
+      const t128 = median(samples128.get(slowestName) ?? [t1m])
+      const ratio = t1m / Math.max(t128, Number.EPSILON)
+      ratios.push({ name, pass: slowestName, ratio, t128, t1m })
+      expect(ratio, `${name}:${slowestName} median t1m/t128 ${ratio.toFixed(2)} (t1m=${t1m.toFixed(2)} t128=${t128.toFixed(2)})`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
+    }
+    const max = ratios.reduce((a, b) => (a.ratio > b.ratio ? a : b))
+    expect(max.ratio, `worst median ${max.name}:${max.pass} ${max.ratio.toFixed(2)}`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
+  })
+
+  it('does not leak a token split across a 64 KiB mid-pass check point (KV, userinfo, URL)', () => {
+    const ext = scrubBounds as BoundsExt
+    const checkBytes = ext.SCRUB_MID_PASS_CHECK_BYTES ?? MID_PASS_CHECK
+    const leaks: string[] = []
+    const rows: Array<{ name: string; secret: string; lead: string; build: (pad: number) => string }> = [
+      {
+        name: 'kv_password',
+        secret: 'zqB64KV0123456789ABCDEF',
+        lead: '\npassword=',
+        build: (pad) => 'x'.repeat(pad) + '\npassword=' + 'zqB64KV0123456789ABCDEF' + ' tail',
+      },
+      {
+        name: 'userinfo',
+        secret: 'zqB64PASS0123456789',
+        lead: ' alice:',
+        build: (pad) => 'x'.repeat(pad) + ' alice:zqB64PASS0123456789@rpc.example.test' + ' tail',
+      },
+      {
+        name: 'url_key',
+        secret: 'zqB64URL0123456789abcdefABCDEF0123',
+        lead: 'https://rpc.example.test/v2/',
+        build: (pad) => 'x'.repeat(pad) + 'https://rpc.example.test/v2/zqB64URL0123456789abcdefABCDEF0123' + ' tail',
+      },
+    ]
+    for (const { name, secret, lead, build } of rows) {
+      // Secret starts 8 bytes before the check point so the token straddles it.
+      const pad = Math.max(0, checkBytes - Buffer.byteLength(lead, 'utf8') - 8)
+      const text = build(pad)
+      const secretAt = text.indexOf(secret)
+      expect(secretAt, `${name} secret present`).toBeGreaterThanOrEqual(0)
+      const secretStart = Buffer.byteLength(text.slice(0, secretAt), 'utf8')
+      const secretEnd = secretStart + Buffer.byteLength(secret, 'utf8')
+      expect(secretStart).toBeLessThan(checkBytes)
+      expect(secretEnd).toBeGreaterThan(checkBytes)
+      const out = safeText(text)
+      if (out.includes(secret.slice(0, 8))) leaks.push(`${name} leaked 8-char prefix`)
+      const offsets = ext.lastMidPassCheckOffsets
+      expect(Array.isArray(offsets) && offsets.length > 0, `${name} recorded mid-pass offsets at token boundaries`).toBe(true)
+      if (offsets) {
+        for (const off of offsets) {
+          if (off > secretStart && off < secretEnd) leaks.push(`${name} mid-pass check at ${off} split the secret [${secretStart},${secretEnd})`)
+        }
+      }
+    }
+    expect(leaks, leaks.join('; ')).toEqual([])
+  })
+})
+
 describe('SO round 4 B1 timing (all 66 families)', () => {
   it.each(CASE_NAMES)(
     '%s at 200 KB finishes under 100 ms',
@@ -312,125 +446,3 @@ describe('SO round 4 B3 single-pass bound', () => {
   })
 })
 
-const KB128 = 128 * 1024
-const MID_PASS_CHECK = 64 * 1024
-const LINEARITY_MAX_RATIO = 12
-
-type BoundsExt = {
-  lastScrubCheckKind?: 'boundary' | 'mid-pass'
-  lastMidPassCheckOffsets?: number[]
-  SCRUB_MID_PASS_CHECK_BYTES?: number
-  subscribeScrubBudgetEvents?: (listener: (event: { type: string }) => void) => () => void
-  _setScrubNowForTests?: (fn?: () => bigint) => void
-}
-
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b)
-  const mid = Math.floor(s.length / 2)
-  return s.length % 2 === 0 ? (s[mid - 1]! + s[mid]!) / 2 : s[mid]!
-}
-
-describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', () => {
-  afterEach(() => {
-    const reset = (scrubBounds as BoundsExt)._setScrubNowForTests
-    reset?.(undefined)
-    vi.restoreAllMocks()
-  })
-
-  it('injected clock that trips mid-pass returns exactly the placeholder and a body-free event', () => {
-    const ext = scrubBounds as BoundsExt
-    const setNow = ext._setScrubNowForTests
-    expect(typeof setNow).toBe('function')
-    const events: Array<{ type: string }> = []
-    const unsub = ext.subscribeScrubBudgetEvents?.((e) => events.push(e))
-    setNow!(() => (ext.lastScrubCheckKind === 'mid-pass' ? 1_000_000_000n : 0n))
-    const secret = 'zqMIDPASS0123456789ABCDEF'
-    // Cross at least one 64 KiB check point inside the KV scanner.
-    const unit = `password=${secret}\n`
-    const input = unit.repeat(Math.ceil((MID_PASS_CHECK * 2) / unit.length))
-    expect(Buffer.byteLength(input, 'utf8')).toBeGreaterThan(MID_PASS_CHECK)
-    const out = safeText(input)
-    unsub?.()
-    expect(out).toBe(placeholder())
-    expect(out).not.toContain(secret)
-    expect(events.some((e) => e.type === 'scrub_budget_exceeded')).toBe(true)
-    expect(JSON.stringify(events)).not.toContain(secret)
-  })
-
-  it('slowest pass is linear: t(1 MiB)/t(128 KiB) <= 12 for every SO shape (median of 5)', { timeout: 180_000 }, () => {
-    const ratios: Array<{ name: string; pass: string; ratio: number; t128: number; t1m: number }> = []
-    for (const [name, gen] of Object.entries(CASES)) {
-      const input128 = gen(KB128).slice(0, KB128)
-      const input1m = gen(MIB1).slice(0, MIB1)
-      safeText(input128.slice(0, 4096))
-      const runRatios: number[] = []
-      const runMeta: Array<{ pass: string; t128: number; t1m: number; ratio: number }> = []
-      for (let r = 0; r < 5; r++) {
-        safeText(input128)
-        const times128 = new Map(scrubBounds.lastScrubPassTimings.map((t) => [t.name, t.ms]))
-        safeText(input1m)
-        const times1m = scrubBounds.lastScrubPassTimings
-        let slowest = times1m[0]
-        for (const t of times1m) if (t.ms > (slowest?.ms ?? 0)) slowest = t
-        expect(slowest, `${name} produced no pass timings`).toBeTruthy()
-        const t1m = slowest!.ms
-        const t128 = times128.get(slowest!.name)
-        const denom = t128 !== undefined && t128 > 0 ? t128 : Math.min(...times128.values(), t1m)
-        const ratio = t1m / Math.max(denom, Number.EPSILON)
-        runRatios.push(ratio)
-        runMeta.push({ pass: slowest!.name, t128: denom, t1m, ratio })
-      }
-      const med = median(runRatios)
-      const worst = runMeta.reduce((a, b) => (a.ratio > b.ratio ? a : b))
-      ratios.push({ name, pass: worst.pass, ratio: med, t128: worst.t128, t1m: worst.t1m })
-      expect(med, `${name}:${worst.pass} median ratio ${med.toFixed(2)} (t1m=${worst.t1m.toFixed(2)} t128=${worst.t128.toFixed(2)})`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
-    }
-    const max = ratios.reduce((a, b) => (a.ratio > b.ratio ? a : b))
-    expect(max.ratio, `worst median ${max.name}:${max.pass} ${max.ratio.toFixed(2)}`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
-  })
-
-  it('does not leak a token split across a 64 KiB mid-pass check point (KV, userinfo, URL)', () => {
-    const ext = scrubBounds as BoundsExt
-    const checkBytes = ext.SCRUB_MID_PASS_CHECK_BYTES ?? MID_PASS_CHECK
-    const leaks: string[] = []
-    const rows: Array<{ name: string; secret: string; build: (pad: number) => string }> = [
-      {
-        name: 'kv_password',
-        secret: 'zqB64KV0123456789ABCDEF',
-        build: (pad) => 'x'.repeat(pad) + 'password=' + 'zqB64KV0123456789ABCDEF' + ' tail',
-      },
-      {
-        name: 'userinfo',
-        secret: 'zqB64PASS0123456789',
-        build: (pad) => 'x'.repeat(pad) + 'alice:zqB64PASS0123456789@rpc.example.test' + ' tail',
-      },
-      {
-        name: 'url_key',
-        secret: 'zqB64URL0123456789abcdefABCDEF0123',
-        build: (pad) => 'x'.repeat(pad) + 'https://rpc.example.test/v2/zqB64URL0123456789abcdefABCDEF0123' + ' tail',
-      },
-    ]
-    for (const { name, secret, build } of rows) {
-      // Secret starts 8 bytes before the check point so the token straddles it.
-      const lead = name === 'kv_password' ? 'password=' : name === 'userinfo' ? 'alice:' : 'https://rpc.example.test/v2/'
-      const pad = Math.max(0, checkBytes - Buffer.byteLength(lead, 'utf8') - 8)
-      const text = build(pad)
-      const secretAt = text.indexOf(secret)
-      expect(secretAt, `${name} secret present`).toBeGreaterThanOrEqual(0)
-      const secretStart = Buffer.byteLength(text.slice(0, secretAt), 'utf8')
-      const secretEnd = secretStart + Buffer.byteLength(secret, 'utf8')
-      expect(secretStart).toBeLessThan(checkBytes)
-      expect(secretEnd).toBeGreaterThan(checkBytes)
-      const out = safeText(text)
-      if (out.includes(secret.slice(0, 8))) leaks.push(`${name} leaked 8-char prefix`)
-      const offsets = ext.lastMidPassCheckOffsets
-      expect(Array.isArray(offsets) && offsets.length > 0, `${name} recorded mid-pass offsets at token boundaries`).toBe(true)
-      if (offsets) {
-        for (const off of offsets) {
-          if (off > secretStart && off < secretEnd) leaks.push(`${name} mid-pass check at ${off} split the secret [${secretStart},${secretEnd})`)
-        }
-      }
-    }
-    expect(leaks, leaks.join('; ')).toEqual([])
-  })
-})
