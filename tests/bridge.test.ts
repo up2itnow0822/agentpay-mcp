@@ -89,21 +89,41 @@ async function broadcastThenThrow(message: string): Promise<never> {
   throw new Error(message)
 }
 
-describe('bridge_usdc MCP surface (route A disabled)', () => {
-  it('returns a disabled error and never calls createBridge (SEC-20261116-05)', async () => {
+describe('bridge_usdc MCP surface (default-off, fail-closed; SEC-20261204-01 / D-18)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('handler rejects with "unavailable until 8.0.0" and never calls createBridge (SEC-20261116-05)', async () => {
     const result = await handleBridgeUsdc({ fromChain: 'base', toChain: 'polygon', amount: '1' })
     expect(result.isError).toBe(true)
+    expect(result.content[0].text).toContain('bridge_usdc unavailable until 8.0.0')
     expect(result.content[0].text).toMatch(/disabled in AgentPay MCP 5\.0\.0 \(route A\)/)
     expect(mockCreateBridge).not.toHaveBeenCalled()
   })
 
-  it('route A: legacy AGENTPAY_ENABLE_EOA_BRIDGE=1 does not re-enable MCP bridge', async () => {
+  it('handler rejects with AGENTPAY_ALLOW_UNPOLICED_SPEND=1 and never reaches wallet or SDK', async () => {
+    const prev = process.env.AGENTPAY_ALLOW_UNPOLICED_SPEND
+    process.env.AGENTPAY_ALLOW_UNPOLICED_SPEND = '1'
+    try {
+      const result = await handleBridgeUsdc({ fromChain: 'base', toChain: 'polygon', amount: '1' })
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toContain('bridge_usdc unavailable until 8.0.0')
+      expect(mockCreateBridge).not.toHaveBeenCalled()
+      expect(vi.mocked(getWallet)).not.toHaveBeenCalled()
+    } finally {
+      if (prev === undefined) delete process.env.AGENTPAY_ALLOW_UNPOLICED_SPEND
+      else process.env.AGENTPAY_ALLOW_UNPOLICED_SPEND = prev
+    }
+  })
+
+  it('legacy AGENTPAY_ENABLE_EOA_BRIDGE=1 does not re-enable MCP bridge', async () => {
     const prev = process.env.AGENTPAY_ENABLE_EOA_BRIDGE
     process.env.AGENTPAY_ENABLE_EOA_BRIDGE = '1'
     try {
       const result = await handleBridgeUsdc({ fromChain: 'base', toChain: 'polygon', amount: '1' })
       expect(result.isError).toBe(true)
-      expect(result.content[0].text).toMatch(/disabled in AgentPay MCP 5\.0\.0 \(route A\)/)
+      expect(result.content[0].text).toContain('bridge_usdc unavailable until 8.0.0')
       expect(mockCreateBridge).not.toHaveBeenCalled()
     } finally {
       if (prev === undefined) delete process.env.AGENTPAY_ENABLE_EOA_BRIDGE
