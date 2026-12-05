@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] — 5.0.x
+
+### Security
+- Temporary npm override pins `ws` to `8.23.1` (GHSA-37g9-w4hg-h9qr) while
+  `viem` stays exactly `2.57.4`. The real fix is: `agentwallet-sdk` ships
+  `viem >= 2.58.10`, then agentpay-mcp bumps `agentwallet-sdk` and drops this
+  override (8.0.0 queue; https://github.com/up2itnow0822/agentpay-mcp/issues/114).
+
 ## [5.0.0] - 2026-10-25
 
 Security release. Repairs all 18 findings (4 high, 13 medium, 1 low) of the
