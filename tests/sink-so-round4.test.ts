@@ -112,15 +112,55 @@ function buildCase(name: string, bytes: number): string {
   return s
 }
 
+/** Build a family body of exactly `bytes` UTF-8 bytes (not String.length). */
+export function buildUtf8Case(name: string, bytes: number): string {
+  const gen = CASES[name]
+  if (!gen) throw new Error(`unknown case ${name}`)
+  // Over-generate in JS chars, then trim on a UTF-8 boundary and pad with ASCII.
+  let s = gen(bytes + 64)
+  const buf = Buffer.from(s, 'utf8')
+  if (buf.length > bytes) {
+    let end = bytes
+    const b = buf.subarray(0, bytes + 4)
+    while (end > 0 && end < b.length && (b[end]! & 0xc0) === 0x80) end--
+    s = buf.subarray(0, end).toString('utf8')
+  }
+  let n = Buffer.byteLength(s, 'utf8')
+  if (n < bytes) s = s + 'x'.repeat(bytes - n)
+  if (Buffer.byteLength(s, 'utf8') > bytes) {
+    const buf2 = Buffer.from(s, 'utf8')
+    let end = bytes
+    while (end > 0 && (buf2[end]! & 0xc0) === 0x80) end--
+    s = buf2.subarray(0, end).toString('utf8')
+    n = Buffer.byteLength(s, 'utf8')
+    if (n < bytes) s = s + 'x'.repeat(bytes - n)
+  }
+  if (Buffer.byteLength(s, 'utf8') !== bytes) {
+    throw new Error(`${name}: built ${Buffer.byteLength(s, 'utf8')} bytes, want ${bytes}`)
+  }
+  return s
+}
+
+function scrubWasInvoked(): boolean {
+  const ext = scrubBounds as { lastScrubInvoked?: boolean }
+  return ext.lastScrubInvoked === true
+}
+
 function elapsedMs(fn: () => void): number {
   const t = process.hrtime.bigint()
   fn()
   return Number(process.hrtime.bigint() - t) / 1e6
 }
 
+const KB8 = 8 * 1024
 const KB128 = 128 * 1024
 const MID_PASS_CHECK = 64 * 1024
+const T_BYTES = 64 * 1024
+const T_MINUS_1 = T_BYTES - 1
+const T_PLUS_1 = T_BYTES + 1
 const LINEARITY_MAX_RATIO = 12
+const BAR_T_MINUS_1_MS = 100
+const BAR_WITHHOLD_MS = 10
 
 type BoundsExt = {
   lastScrubCheckKind?: 'boundary' | 'mid-pass'
@@ -164,53 +204,51 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
     expect(JSON.stringify(events)).not.toContain(secret)
   })
 
-  it('slowest pass is linear: t(1 MiB)/t(128 KiB) <= 12 for every SO shape (median of 5)', { timeout: 180_000 }, () => {
-    const ratios: Array<{ name: string; pass: string; ratio: number; t128: number; t1m: number }> = []
-    for (const [name, gen] of Object.entries(CASES)) {
-      const input128 = gen(KB128).slice(0, KB128)
-      const input1m = gen(MIB1).slice(0, MIB1)
-      safeText(input128)
-      safeText(input1m)
-      const samples128 = new Map<string, number[]>()
-      const samples1m = new Map<string, number[]>()
+  it('slowest pass is linear: t(T-1)/t(8 KiB) <= 12 for every SO shape (median of 5)', { timeout: 180_000 }, () => {
+    const ratios: Array<{ name: string; pass: string; ratio: number; t8: number; tTm1: number }> = []
+    for (const name of CASE_NAMES) {
+      const input8 = buildUtf8Case(name, KB8)
+      const inputTm1 = buildUtf8Case(name, T_MINUS_1)
+      safeText(input8)
+      safeText(inputTm1)
+      const samples8 = new Map<string, number[]>()
+      const samplesT = new Map<string, number[]>()
       const push = (into: Map<string, number[]>, rows: typeof scrubBounds.lastScrubPassTimings) => {
-        for (const t of rows) {
-          const arr = into.get(t.name) ?? []
-          arr.push(t.ms)
-          into.set(t.name, arr)
+        for (const row of rows) {
+          const arr = into.get(row.name) ?? []
+          arr.push(row.ms)
+          into.set(row.name, arr)
         }
       }
-      // Each of the 5 runs estimates t(128 KiB) as the median of 8 invocations so
-      // the ratio is not dominated by sub-millisecond scheduling noise.
       const SMALL_BATCH = 8
       for (let r = 0; r < 5; r++) {
-        const run128 = new Map<string, number[]>()
+        const run8 = new Map<string, number[]>()
         for (let k = 0; k < SMALL_BATCH; k++) {
-          safeText(input128)
-          push(run128, scrubBounds.lastScrubPassTimings)
+          safeText(input8)
+          push(run8, scrubBounds.lastScrubPassTimings)
         }
-        for (const [pass, xs] of run128) {
-          const arr = samples128.get(pass) ?? []
+        for (const [pass, xs] of run8) {
+          const arr = samples8.get(pass) ?? []
           arr.push(median(xs))
-          samples128.set(pass, arr)
+          samples8.set(pass, arr)
         }
-        safeText(input1m)
-        push(samples1m, scrubBounds.lastScrubPassTimings)
+        safeText(inputTm1)
+        push(samplesT, scrubBounds.lastScrubPassTimings)
       }
-      expect(samples1m.size, `${name} produced no pass timings`).toBeGreaterThan(0)
+      expect(samplesT.size, `${name} produced no pass timings`).toBeGreaterThan(0)
       let slowestName = ''
-      let t1m = -1
-      for (const [pass, xs] of samples1m) {
+      let tTm1 = -1
+      for (const [pass, xs] of samplesT) {
         const med = median(xs)
-        if (med > t1m) {
-          t1m = med
+        if (med > tTm1) {
+          tTm1 = med
           slowestName = pass
         }
       }
-      const t128 = median(samples128.get(slowestName) ?? [t1m])
-      const ratio = t1m / Math.max(t128, Number.EPSILON)
-      ratios.push({ name, pass: slowestName, ratio, t128, t1m })
-      expect(ratio, `${name}:${slowestName} median t1m/t128 ${ratio.toFixed(2)} (t1m=${t1m.toFixed(2)} t128=${t128.toFixed(2)})`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
+      const t8 = median(samples8.get(slowestName) ?? [tTm1])
+      const ratio = tTm1 / Math.max(t8, Number.EPSILON)
+      ratios.push({ name, pass: slowestName, ratio, t8, tTm1 })
+      expect(ratio, `${name}:${slowestName} median t(T-1)/t(8KiB) ${ratio.toFixed(2)} (tT-1=${tTm1.toFixed(2)} t8=${t8.toFixed(2)})`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
     }
     const max = ratios.reduce((a, b) => (a.ratio > b.ratio ? a : b))
     expect(max.ratio, `worst median ${max.name}:${max.pass} ${max.ratio.toFixed(2)}`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
@@ -308,37 +346,98 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
   })
 })
 
-describe('SO round 4 B1 timing (all 66 families)', () => {
+describe('CTO withhold-on-size B1 (all 66 families at 200 KB and 1 MiB)', () => {
   it.each(CASE_NAMES)(
-    '%s at 200 KB finishes under 100 ms',
+    '%s at 200 KB withholds (placeholder, no scrub, 0 echo) within 10 ms',
     { timeout: TIMING_TEST_TIMEOUT_MS },
     (name) => {
-      const input = buildCase(name, KB200)
-      const ms = elapsedMs(() => {
-        safeText(input)
-      })
-      expect(ms).toBeLessThan(BAR_200KB_MS)
-    }
-  )
-
-  it.each(CASE_NAMES)(
-    '%s at 1 MiB completes in 250 ms or returns the exact placeholder within 250 ms plus one 64 KiB interval',
-    { timeout: TIMING_TEST_TIMEOUT_MS },
-    (name) => {
-      const input = buildCase(name, MIB1)
+      const input = buildUtf8Case(name, KB200)
       let out = ''
       const ms = elapsedMs(() => {
         out = safeText(input)
       })
-      const intervals = (scrubBounds as BoundsExt).lastScrubIntervalMs
-      expect(Array.isArray(intervals) && intervals.length > 0, `${name} recorded 64 KiB intervals`).toBe(true)
-      const maxInterval = (intervals ?? []).reduce((m, r) => Math.max(m, r.ms), 0)
-      expect(maxInterval, `${name} slowest 64 KiB interval ${maxInterval.toFixed(2)} ms`).toBeLessThanOrEqual(BAR_INTERVAL_MS)
-      if (out === placeholder()) {
-        expect(out).toBe(placeholder())
-        expect(ms, `${name} placeholder wall ${ms.toFixed(1)} ms`).toBeLessThanOrEqual(BAR_1MIB_PLACEHOLDER_MS)
-      } else {
-        expect(ms, `${name} complete scrub ${ms.toFixed(1)} ms`).toBeLessThanOrEqual(BAR_1MIB_MS)
+      expect(ms, `${name} 200 KB withhold wall ${ms.toFixed(2)} ms`).toBeLessThan(BAR_WITHHOLD_MS)
+      expect(out).toBe(placeholder())
+      expect(scrubWasInvoked(), `${name} 200 KB must not invoke the scrubber`).toBe(false)
+      // 0 bytes of input echoed: no 8-char slice of the body appears in the output.
+      const sample = input.slice(0, 16)
+      if (sample.length >= 8) {
+        expect(out.includes(sample.slice(0, 8)), `${name} echoed input prefix`).toBe(false)
+      }
+    }
+  )
+
+  it.each(CASE_NAMES)(
+    '%s at 1 MiB withholds (placeholder, no scrub, 0 echo) within 10 ms',
+    { timeout: TIMING_TEST_TIMEOUT_MS },
+    (name) => {
+      const input = buildUtf8Case(name, MIB1)
+      let out = ''
+      const ms = elapsedMs(() => {
+        out = safeText(input)
+      })
+      expect(ms, `${name} 1 MiB withhold wall ${ms.toFixed(2)} ms`).toBeLessThan(BAR_WITHHOLD_MS)
+      expect(out).toBe(placeholder())
+      expect(scrubWasInvoked(), `${name} 1 MiB must not invoke the scrubber`).toBe(false)
+      const sample = input.slice(0, 16)
+      if (sample.length >= 8) {
+        expect(out.includes(sample.slice(0, 8)), `${name} echoed input prefix`).toBe(false)
+      }
+    }
+  )
+})
+
+describe('CTO withhold-on-size B2 boundaries (T-1 / T / T+1) and B3 (T-1 100 ms)', () => {
+  it.each(CASE_NAMES)(
+    '%s at T-1 is scrubbed (not withheld)',
+    { timeout: TIMING_TEST_TIMEOUT_MS },
+    (name) => {
+      const input = buildUtf8Case(name, T_MINUS_1)
+      const out = safeText(input)
+      expect(Buffer.byteLength(input, 'utf8')).toBe(T_MINUS_1)
+      expect(out, `${name} T-1 must be scrubbed, not the placeholder`).not.toBe(placeholder())
+      // lastScrubInvoked is added with the gate; when present it must be true.
+      const invoked = (scrubBounds as { lastScrubInvoked?: boolean }).lastScrubInvoked
+      if (typeof invoked === 'boolean') {
+        expect(invoked, `${name} T-1 must invoke the scrubber`).toBe(true)
+      }
+    }
+  )
+
+  it.each(CASE_NAMES)(
+    '%s at T withholds',
+    { timeout: TIMING_TEST_TIMEOUT_MS },
+    (name) => {
+      const input = buildUtf8Case(name, T_BYTES)
+      const out = safeText(input)
+      expect(out).toBe(placeholder())
+      expect(scrubWasInvoked(), `${name} T must not invoke the scrubber`).toBe(false)
+    }
+  )
+
+  it.each(CASE_NAMES)(
+    '%s at T+1 withholds',
+    { timeout: TIMING_TEST_TIMEOUT_MS },
+    (name) => {
+      const input = buildUtf8Case(name, T_PLUS_1)
+      const out = safeText(input)
+      expect(out).toBe(placeholder())
+      expect(scrubWasInvoked(), `${name} T+1 must not invoke the scrubber`).toBe(false)
+    }
+  )
+
+  it.each(CASE_NAMES)(
+    '%s at T-1 completes within 100 ms wall and 100 ms per pass',
+    { timeout: TIMING_TEST_TIMEOUT_MS },
+    (name) => {
+      const input = buildUtf8Case(name, T_MINUS_1)
+      const ms = elapsedMs(() => {
+        safeText(input)
+      })
+      expect(ms, `${name} T-1 wall ${ms.toFixed(2)} ms`).toBeLessThanOrEqual(BAR_T_MINUS_1_MS)
+      const passes = scrubBounds.lastScrubPassTimings ?? []
+      for (const row of passes) {
+        expect(row.ms, `${name}:${row.name} ${row.ms.toFixed(2)} ms`).toBeLessThanOrEqual(BAR_T_MINUS_1_MS)
       }
     }
   )
