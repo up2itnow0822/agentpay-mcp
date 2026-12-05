@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and review x402 pay-to /
   cap binding requirements on paid tools.
 
+### Security
+- Temporary npm override pins `ws` to `8.23.1` (GHSA-37g9-w4hg-h9qr) while
+  `viem` stays exactly `2.57.4`. The real fix is: `agentwallet-sdk` ships
+  `viem >= 2.58.10`, then agentpay-mcp bumps `agentwallet-sdk` and drops this
+  override (8.0.0 queue; https://github.com/up2itnow0822/agentpay-mcp/issues/114).
+
 ### STOP (requires agentwallet-sdk 8.x — not in this release)
 - Native SDK 8 deployment identity inside `createWallet` (factory binding at SDK layer).
 - SDK 8 structured `agentTransferToken` return values (`executed` / `queued` objects without receipt parsing).
