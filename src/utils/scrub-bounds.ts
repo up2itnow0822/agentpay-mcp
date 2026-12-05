@@ -11,6 +11,8 @@ export const SCRUB_CAP_FLOOR_BYTES = 1024
 /** Default deadline, checked between regex passes on a monotonic clock. */
 export const DEFAULT_SCRUB_DEADLINE_MS = 250
 export const SCRUB_DEADLINE_FLOOR_MS = 1
+/** Mid-pass deadline samples inside the KV / userinfo / URL scanners only. */
+export const SCRUB_MID_PASS_CHECK_BYTES = 65_536
 
 /** Inserted after a successful under-cap scrub when the last 512 bytes of output are dropped. */
 export const PRE_SCRUB_CUT_MARKER = '\n... [body truncated before scrub]\n'
@@ -80,8 +82,15 @@ export function emitScrubBudgetExceeded(): void {
 export type ScrubPassTiming = { name: string; ms: number }
 export let lastScrubPassTimings: ScrubPassTiming[] = []
 
+/** Kind of the most recent deadline sample. Tests use mid-pass to trip an injected clock. */
+export type ScrubCheckKind = 'boundary' | 'mid-pass'
+export let lastScrubCheckKind: ScrubCheckKind | undefined
+/** UTF-8 byte offsets of mid-pass checks (token boundaries only). */
+export let lastMidPassCheckOffsets: number[] = []
+
 export type ScrubDeadlineCtx = {
   check: () => void
+  checkMidPass: (inputOffset: number) => void
   runPass: <T>(name: string, work: () => T) => T
 }
 
@@ -90,13 +99,24 @@ export function createDeadlineCtx(deadlineMs: number): ScrubDeadlineCtx {
   const deadlineNs = BigInt(deadlineMs) * 1_000_000n
   const timings: ScrubPassTiming[] = []
   lastScrubPassTimings = timings
+  lastMidPassCheckOffsets = []
+  lastScrubCheckKind = undefined
   const check = (): void => {
+    lastScrubCheckKind = 'boundary'
+    if (scrubNow() - start > deadlineNs) {
+      throw new ScrubBudgetExceededError()
+    }
+  }
+  const checkMidPass = (inputOffset: number): void => {
+    lastScrubCheckKind = 'mid-pass'
+    lastMidPassCheckOffsets.push(inputOffset)
     if (scrubNow() - start > deadlineNs) {
       throw new ScrubBudgetExceededError()
     }
   }
   return {
     check,
+    checkMidPass,
     runPass: <T>(name: string, work: () => T): T => {
       check()
       const t0 = scrubNow()

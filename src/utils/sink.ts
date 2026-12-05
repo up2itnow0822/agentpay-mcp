@@ -13,6 +13,7 @@ import { maskSensitiveTextFields } from './sink-sensitive-text.js'
 import {
   REDACTION_GUARD_ERROR_TEXT,
   SCRUB_BUDGET_PLACEHOLDER,
+  SCRUB_MID_PASS_CHECK_BYTES,
   TEXT_OUTPUT_MAX_BYTES,
   type ScrubDeadlineCtx,
 } from './scrub-bounds.js'
@@ -105,7 +106,6 @@ function redactUrl(url: string): string {
 
 // `[` ends a URL too, so an earlier `[redacted]` never hides a key path from R3.
 // No leading \b: `abhttps://…` must match in the first pass too (R7 idempotence).
-const URL_RE = /(?:https?|wss?):\/\/[^\s"'<>`)\[\]]+/gi
 // Hex-bounded, not \b-bounded: ANSI codes (`\x1b[0m`) end in a word char.
 const HEX64_RE = /(?<![0-9a-fA-F])(0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])/g
 const SPLIT_HEX64_RE =
@@ -170,8 +170,218 @@ const SINGLE_QUOTED_SET_COOKIE_HEADER_RE = new RegExp(
   'gi'
 )
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi
-const USERINFO_AT_RE =
-  /(?:^|(?<=[\s,;"'`]))([a-zA-Z0-9._-]{1,64}):([^@\s'"`,;()]{1,256})@([a-zA-Z0-9][a-zA-Z0-9.-]{0,253})/g
+function utf8LenRange(text: string, from: number, to: number): number {
+  for (let k = from; k < to; k++) {
+    if (text.charCodeAt(k) > 0x7f) return Buffer.byteLength(text.slice(from, to), 'utf8')
+  }
+  return to - from
+}
+
+function makeMidPassTick(ctx: ScrubDeadlineCtx | undefined): (bytes: number) => void {
+  let nextCheck = SCRUB_MID_PASS_CHECK_BYTES
+  return (bytes: number): void => {
+    if (!ctx?.checkMidPass) return
+    if (bytes >= nextCheck) {
+      ctx.checkMidPass(bytes)
+      nextCheck = (Math.floor(bytes / SCRUB_MID_PASS_CHECK_BYTES) + 1) * SCRUB_MID_PASS_CHECK_BYTES
+    }
+  }
+}
+
+function isJsRegexSpace(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 11 ||
+    code === 12 ||
+    code === 13 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  )
+}
+
+function isUrlEndChar(code: number): boolean {
+  if (isJsRegexSpace(code)) return true
+  return (
+    code === 0x22 ||
+    code === 0x27 ||
+    code === 0x3c ||
+    code === 0x3e ||
+    code === 0x60 ||
+    code === 0x29 ||
+    code === 0x5b ||
+    code === 0x5d
+  )
+}
+
+function schemeLengthBeforeColonSlash(text: string, colon: number): number {
+  // Look behind `://` for http, https, ws, or wss (ASCII, case-insensitive).
+  if (colon >= 5) {
+    const a = text.charCodeAt(colon - 5) | 32
+    const b = text.charCodeAt(colon - 4) | 32
+    const c = text.charCodeAt(colon - 3) | 32
+    const d = text.charCodeAt(colon - 2) | 32
+    const e = text.charCodeAt(colon - 1) | 32
+    if (a === 104 && b === 116 && c === 116 && d === 112 && e === 115) return 5 // https
+  }
+  if (colon >= 4) {
+    const a = text.charCodeAt(colon - 4) | 32
+    const b = text.charCodeAt(colon - 3) | 32
+    const c = text.charCodeAt(colon - 2) | 32
+    const d = text.charCodeAt(colon - 1) | 32
+    if (a === 104 && b === 116 && c === 116 && d === 112) return 4 // http
+  }
+  if (colon >= 3) {
+    const a = text.charCodeAt(colon - 3) | 32
+    const b = text.charCodeAt(colon - 2) | 32
+    const c = text.charCodeAt(colon - 1) | 32
+    if (a === 119 && b === 115 && c === 115) return 3 // wss
+  }
+  if (colon >= 2) {
+    const a = text.charCodeAt(colon - 2) | 32
+    const b = text.charCodeAt(colon - 1) | 32
+    if (a === 119 && b === 115) return 2 // ws
+  }
+  return 0
+}
+
+function redactUrlsLinear(text: string, ctx?: ScrubDeadlineCtx): string {
+  const tick = makeMidPassTick(ctx)
+  const parts: string[] = []
+  let i = 0
+  let bytes = 0
+  const len = text.length
+  const advance = (to: number, atBoundary: boolean): void => {
+    bytes += utf8LenRange(text, i, to)
+    i = to
+    if (atBoundary) tick(bytes)
+  }
+  while (i < len) {
+    const found = text.indexOf('://', i)
+    if (found < 0) {
+      parts.push(text.slice(i))
+      break
+    }
+    const schemeLen = schemeLengthBeforeColonSlash(text, found)
+    if (schemeLen === 0) {
+      parts.push(text.slice(i, found + 3))
+      advance(found + 3, true)
+      continue
+    }
+    const start = found - schemeLen
+    if (start > i) parts.push(text.slice(i, start))
+    if (start > i) {
+      bytes += utf8LenRange(text, i, start)
+      i = start
+    }
+    let end = found + 3
+    while (end < len && !isUrlEndChar(text.charCodeAt(end))) end++
+    parts.push(redactUrl(text.slice(start, end)))
+    advance(end, true)
+  }
+  return parts.join('')
+}
+
+function isUserFirst(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 46 ||
+    code === 95 ||
+    code === 45
+  )
+}
+
+function isUserinfoLeftBoundary(text: string, userStart: number): boolean {
+  if (userStart === 0) return true
+  const c = text.charCodeAt(userStart - 1)
+  if (isJsRegexSpace(c)) return true
+  return c === 44 || c === 59 || c === 34 || c === 39 || c === 96 // , ; " ' `
+}
+
+function isPassChar(code: number): boolean {
+  if (code === 64) return false // @
+  if (isJsRegexSpace(code)) return false
+  // '"`,;()
+  return code !== 39 && code !== 34 && code !== 96 && code !== 44 && code !== 59 && code !== 40 && code !== 41
+}
+
+function isHostFirst(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+function isHostRest(code: number): boolean {
+  return isHostFirst(code) || code === 46 || code === 45
+}
+
+function redactUserinfoLinear(text: string, ctx?: ScrubDeadlineCtx): string {
+  const tick = makeMidPassTick(ctx)
+  const parts: string[] = []
+  let i = 0
+  let bytes = 0
+  const len = text.length
+  const advance = (to: number, atBoundary: boolean): void => {
+    bytes += utf8LenRange(text, i, to)
+    i = to
+    if (atBoundary) tick(bytes)
+  }
+  while (i < len) {
+    const colon = text.indexOf(':', i)
+    if (colon < 0) {
+      parts.push(text.slice(i))
+      break
+    }
+    let userStart = colon
+    while (userStart > i && isUserFirst(text.charCodeAt(userStart - 1)) && colon - (userStart - 1) <= 64) {
+      userStart--
+    }
+    const userLen = colon - userStart
+    const leftOk = userLen >= 1 && userLen <= 64 && isUserinfoLeftBoundary(text, userStart)
+    let passEnd = -1
+    let hostEnd = -1
+    if (leftOk) {
+      let p = colon + 1
+      const passLimit = Math.min(len, p + 256)
+      while (p < passLimit && isPassChar(text.charCodeAt(p))) p++
+      const passLen = p - (colon + 1)
+      if (passLen >= 1 && passLen <= 256 && p < len && text.charCodeAt(p) === 64) {
+        const hostStart = p + 1
+        if (hostStart < len && isHostFirst(text.charCodeAt(hostStart))) {
+          let h = hostStart + 1
+          const hostLimit = hostStart + 254
+          while (h < len && h < hostLimit && isHostRest(text.charCodeAt(h))) h++
+          passEnd = p
+          hostEnd = h
+        }
+      }
+    }
+    if (hostEnd < 0) {
+      parts.push(text.slice(i, colon + 1))
+      advance(colon + 1, true)
+      continue
+    }
+    if (userStart > i) parts.push(text.slice(i, userStart))
+    if (userStart > i) {
+      bytes += utf8LenRange(text, i, userStart)
+      i = userStart
+    }
+    const user = text.slice(userStart, colon)
+    const host = text.slice(passEnd + 1, hostEnd)
+    parts.push(`${user}:[redacted]@${host}`)
+    advance(hostEnd, true)
+  }
+  return parts.join('')
+}
+
 /** R6: JWT-shaped tokens (three base64url segments; header segment starts with eyJ). */
 const JWT_RE = /eyJ[A-Za-z0-9_-]*(?:\s*\.\s*)[A-Za-z0-9_-]+(?:\s*\.\s*)[A-Za-z0-9_-]+/g
 // Any whitespace between words (incl. NBSP), so a mnemonic split across lines still matches.
@@ -730,7 +940,7 @@ export function redactSecrets(
     }
     }
     if (out.includes('://') || out.includes('www.') || out.includes('WWW.')) {
-      out = go('r3_urls', () => out.replace(URL_RE, (u) => redactUrl(u)))
+      out = go('r3_urls', () => redactUrlsLinear(out, ctx))
     }
     // R6 (set-cookie before cookie so Set-Cookie is not treated as a cookie suffix)
     const hasCookie = /cookie/i.test(out)
@@ -768,9 +978,7 @@ export function redactSecrets(
       )
     }
     if (out.includes('@') && out.includes(':')) {
-      out = go('r6_userinfo', () =>
-        out.replace(USERINFO_AT_RE, (_m, user: string, _pass: string, host: string) => `${user}:[redacted]@${host}`)
-      )
+      out = go('r6_userinfo', () => redactUserinfoLinear(out, ctx))
     }
     if (out.includes('--')) {
       out = go('r6_cli_flags', () => {

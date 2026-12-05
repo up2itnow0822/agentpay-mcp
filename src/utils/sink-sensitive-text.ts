@@ -2,6 +2,8 @@
  * B1 sensitive field masking for tool text (outside vendored redact-core).
  * Normalizes key names and masks string values in JSON-shaped and key=value text.
  */
+import { SCRUB_MID_PASS_CHECK_BYTES, type ScrubDeadlineCtx } from './scrub-bounds.js'
+
 export function normalizeSensitiveKeyName(name: string): string {
   return name.toLowerCase().replace(/[-_.\s]/g, '')
 }
@@ -346,35 +348,77 @@ function takeQuotedValue(text: string, start: number, quote: '"' | "'"): { value
   return { value: text.slice(start), end: text.length }
 }
 
-function maskKvFieldsLinear(text: string): string {
+function utf8LenRange(text: string, from: number, to: number): number {
+  for (let k = from; k < to; k++) {
+    if (text.charCodeAt(k) > 0x7f) return Buffer.byteLength(text.slice(from, to), 'utf8')
+  }
+  return to - from
+}
+
+function endsWithRandomSpace(text: string, i: number): boolean {
+  if (i < 7) return false
+  const sp = text.charCodeAt(i - 1)
+  if (sp !== 32 && sp !== 9 && sp !== 10 && sp !== 13 && sp !== 0xa0) return false
+  const a = i - 7
+  return (
+    (text.charCodeAt(a) | 32) === 114 &&
+    (text.charCodeAt(a + 1) | 32) === 97 &&
+    (text.charCodeAt(a + 2) | 32) === 110 &&
+    (text.charCodeAt(a + 3) | 32) === 100 &&
+    (text.charCodeAt(a + 4) | 32) === 111 &&
+    (text.charCodeAt(a + 5) | 32) === 109
+  )
+}
+
+function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMidPass'>): string {
   const needKv = text.includes(':') || text.includes('=')
   if (!needKv) return text
   const parts: string[] = []
   let i = 0
   const len = text.length
+  let bytes = 0
+  let nextCheck = SCRUB_MID_PASS_CHECK_BYTES
+  const tick = (): void => {
+    if (!ctx?.checkMidPass) return
+    if (bytes >= nextCheck) {
+      ctx.checkMidPass(bytes)
+      nextCheck = (Math.floor(bytes / SCRUB_MID_PASS_CHECK_BYTES) + 1) * SCRUB_MID_PASS_CHECK_BYTES
+    }
+  }
+  const advance = (to: number, atBoundary: boolean): void => {
+    bytes += utf8LenRange(text, i, to)
+    i = to
+    if (atBoundary) tick()
+  }
   while (i < len) {
-    const boundary = i === 0 || !isWordChar(text[i - 1]!)
-    if (!boundary) {
-      parts.push(text[i]!)
-      i++
+    const midWord =
+      i > 0 &&
+      isWordCharCode(text.charCodeAt(i - 1)) &&
+      isWordCharCode(text.charCodeAt(i))
+    if (midWord) {
+      let k = i + 1
+      while (k < len && isWordCharCode(text.charCodeAt(k))) k++
+      parts.push(text.slice(i, k))
+      advance(k, true)
       continue
     }
     const keyInfo = readKeyAt(text, i)
     if (!keyInfo) {
       parts.push(text[i]!)
-      i++
+      advance(i + 1, true)
       continue
     }
     let j = skipWs(text, keyInfo.end)
     if (j >= len || (text[j] !== ':' && text[j] !== '=')) {
       parts.push(text.slice(i, keyInfo.end))
-      i = keyInfo.end
+      advance(keyInfo.end, true)
       continue
     }
     j++
     j = skipWs(text, j)
     if (j >= len) {
       parts.push(text.slice(i))
+      advance(len, true)
       break
     }
     const rawKey = keyInfo.key
@@ -391,10 +435,9 @@ function maskKvFieldsLinear(text: string): string {
         masked = true
       }
     } else if (!shortNonSecret && SENSITIVE_KV_TO_EOL.has(norm)) {
-      const beforeKey = text.slice(Math.max(0, i - 8), i)
-      if (norm === 'seed' && /random\s$/i.test(beforeKey)) {
+      if (norm === 'seed' && endsWithRandomSpace(text, i)) {
         parts.push(text[i]!)
-        i++
+        advance(i + 1, false)
         continue
       }
       const lineEnd = text.indexOf('\n', j)
@@ -417,11 +460,11 @@ function maskKvFieldsLinear(text: string): string {
       valEnd = takeUnquotedValue(text, j).end
     }
     if (masked) {
-      i = valEnd
+      advance(valEnd, true)
       continue
     }
     parts.push(text.slice(i, valEnd))
-    i = valEnd
+    advance(valEnd, true)
   }
   return parts.join('')
 }
@@ -443,12 +486,12 @@ function maskSensitiveLines(text: string): string {
 
 export function maskSensitiveTextFields(
   text: string,
-  ctx?: { runPass: <T>(name: string, work: () => T) => T }
+  ctx?: Pick<ScrubDeadlineCtx, 'runPass' | 'checkMidPass'>
 ): string {
   if (!text) return text
   const run = ctx?.runPass ?? ((_n: string, work: () => string) => work())
   let out = run('maskJsonStringFields', () => maskJsonStringFields(text))
-  out = run('maskKvFieldsLinear', () => maskKvFieldsLinear(out))
+  out = run('maskKvFieldsLinear', () => maskKvFieldsLinear(out, ctx))
   out = run('maskSensitiveLines', () => maskSensitiveLines(out))
   return out
 }
