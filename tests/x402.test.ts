@@ -99,7 +99,8 @@ import {
   UNTRUSTED_BODY_END,
   UNTRUSTED_BODY_WARNING,
 } from '../src/utils/format.js';
-import { _resetSpendIntentStore } from '../src/utils/spend-intent.js';
+import { _resetSpendIntentStore, SEND_TOKEN_INTENT_TTL_MS } from '../src/utils/spend-intent.js';
+import { SCRUB_BUDGET_PLACEHOLDER, SCRUB_WITHHOLD_THRESHOLD_BYTES } from '../src/utils/scrub-bounds.js';
 import { policyEngine, reservedResult } from './helpers/policy-engine.js';
 import {
   _resetX402SettlementLog,
@@ -2089,5 +2090,176 @@ describe('get_transaction_history tool', () => {
     expect(text).toContain('**x402 Payment**');
     expect(text).not.toContain(fakeRpcSecret);
     expect(text).toContain('URL: [redacted]');
+  });
+});
+
+const PAID_WITHHOLD_SENTENCE =
+  'Payment settled. The response body was 64 KiB or larger and was withheld; it cannot be retrieved through agentpay-mcp. Do not pay again.';
+
+describe('CTO-116 / SO F1 F3 real x402_pay and history withhold paths', () => {
+  const T = SCRUB_WITHHOLD_THRESHOLD_BYTES;
+  const PH = SCRUB_BUDGET_PLACEHOLDER;
+  const CANARY = 'zqTOOLCANARY116_' + 'ABCDEFGH0123456789';
+  const sizes = [
+    ['T-1', T - 1],
+    ['T', T],
+    ['T+1', T + 1],
+    ['200KB', 200 * 1024],
+    ['1MiB', 1024 * 1024],
+  ] as const;
+
+  const bigBody = (n: number) => CANARY + 'x'.repeat(Math.max(0, n - CANARY.length));
+
+  function endlessStream(): Response {
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        pulls++;
+        c.enqueue(new TextEncoder().encode((pulls === 1 ? CANARY : '') + 'y'.repeat(1000)));
+      },
+    });
+    return new Response(stream, { status: 200 });
+  }
+
+  function payingClient(body: string | Response, payments: { n: number }) {
+    mockCreateX402Client.mockImplementation(adaptX402Mock((_wallet, config) => ({
+      fetch: async (url: string) => {
+        payments.n++;
+        config?.onPaymentComplete?.({
+          timestamp: Date.now(),
+          service: 'api.example.com',
+          url,
+          amount: 1_000_000n,
+          token: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' as `0x${string}`,
+          recipient: '0xfeedfacefeedfacefeedfacefeedfacefeedface' as `0x${string}`,
+          txHash: '0xc480941a588f513a6f4ecbcee0826ea66147b0f68488131572522830b4ac60fb' as `0x${string}`,
+          network: 'base:8453',
+          scheme: 'exact',
+          success: true,
+        });
+        return typeof body === 'string' ? new Response(body, { status: 200 }) : body;
+      },
+      getTransactionLog: vi.fn(() => []),
+      getDailySpendSummary: vi.fn(() => ({ global: 0n, byService: {}, resetsAt: 0 })),
+      budgetTracker: {},
+    })));
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    install402ProbeConnector();
+    mockCreateX402Client.mockReset();
+    mockCreateX402Client.mockImplementation(adaptX402Mock(() => mockX402Client));
+    _resetPolicyStore();
+    _resetSpendIntentStore();
+    _resetX402SettlementLog();
+    _clearAllSessions();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    _clearAllSessions();
+  });
+
+  it.each(sizes)('x402_pay unpaid %s body: T-1 succeeds, T+ is isError + placeholder, no canary', async (label, n) => {
+    mockX402Fetch.mockResolvedValueOnce(new Response(bigBody(n), { status: 200 }));
+    const result = await handleX402Pay({ url: 'https://api.example.com/free-withhold' });
+    const text = result.content[0]!.text;
+    if (n < T) {
+      expect(result.isError).toBeFalsy();
+      expect(text).not.toBe(PH);
+    } else {
+      expect(result.isError).toBe(true);
+      expect(text).toContain(PH);
+      expect(text).not.toContain(CANARY);
+    }
+  });
+
+  it.each(sizes)('x402_pay paid %s body is isError with the fixed sentence and placeholder when >= T', async (label, n) => {
+    const payments = { n: 0 };
+    payingClient(bigBody(n), payments);
+    const result = await handleX402Pay({ url: `https://api.example.com/paid-withhold-${label}` });
+    const text = result.content[0]!.text;
+    expect(payments.n).toBe(1);
+    if (n < T) {
+      expect(result.isError).toBeFalsy();
+      expect(text).toContain('Payment Made');
+    } else {
+      expect(result.isError).toBe(true);
+      expect(text).toContain('Payment Made');
+      expect(text).toContain(PAID_WITHHOLD_SENTENCE);
+      expect(text).toContain(PH);
+      expect(text.indexOf(PAID_WITHHOLD_SENTENCE)).toBeLessThan(text.indexOf(PH));
+      expect(text).not.toContain(CANARY);
+      expect((text.match(new RegExp(PAID_WITHHOLD_SENTENCE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) ?? []).length).toBe(1);
+    }
+  });
+
+  it('x402_pay paid endless stream withholds with isError, 1 sign, record kept, no re-sign without or with idempotencyKey', async () => {
+    const payments = { n: 0 };
+    payingClient(endlessStream(), payments);
+    const first = await handleX402Pay({ url: 'https://api.example.com/paid-stream' });
+    expect(first.isError).toBe(true);
+    expect(first.content[0]!.text).toContain(PAID_WITHHOLD_SENTENCE);
+    expect(first.content[0]!.text).toContain(PH);
+    expect(first.content[0]!.text).not.toContain(CANARY);
+    expect(payments.n).toBe(1);
+    vi.useFakeTimers({ now: Date.now() });
+    vi.advanceTimersByTime(SEND_TOKEN_INTENT_TTL_MS + 1);
+    const retry = await handleX402Pay({ url: 'https://api.example.com/paid-stream' });
+    expect(payments.n, 'keyless retry after TTL must not re-sign').toBe(1);
+    expect(retry.isError).toBe(true);
+    expect(retry.content[0]!.text).toContain(PAID_WITHHOLD_SENTENCE);
+
+    const keyedPayments = { n: 0 };
+    payingClient(endlessStream(), keyedPayments);
+    const k1 = await handleX402Pay({ url: 'https://api.example.com/paid-stream-key', idempotencyKey: 'k-stream' });
+    expect(k1.isError).toBe(true);
+    expect(keyedPayments.n).toBe(1);
+    vi.advanceTimersByTime(SEND_TOKEN_INTENT_TTL_MS + 1);
+    const k2 = await handleX402Pay({ url: 'https://api.example.com/paid-stream-key', idempotencyKey: 'k-stream' });
+    expect(keyedPayments.n).toBe(1);
+    expect(k2.isError).toBe(true);
+  });
+
+  it('x402_pay session-reuse of a T body returns isError and no canary', async () => {
+    await createSession({
+      endpoint: 'https://session.example.com/v1',
+      scope: 'prefix',
+      ttlSeconds: 3600,
+      paymentTxHash: '0xsessiontx',
+      paymentAmount: 1_000_000n,
+      paymentToken: '0x0000000000000000000000000000000000000000',
+      paymentRecipient: '0xfeedfacefeedfacefeedfacefeedfacefeedface',
+      walletAddress: '0x1234567890123456789012345678901234567890',
+      signMessage: async () => '0xsig',
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(bigBody(T), { status: 200 }));
+    try {
+      const result = await handleX402Pay({ url: 'https://session.example.com/v1/data' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]!.text).toContain(PH);
+      expect(result.content[0]!.text).not.toContain(CANARY);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('get_transaction_history returns isError when the on-chain error is withheld', async () => {
+    recordX402Settlement({
+      intentKey: 'x402_pay#history-withhold',
+      url: 'https://api.example.com/paid',
+      method: 'GET',
+      amount: '1',
+      token: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+      recipient: '0xfeedfacefeedfacefeedfacefeedfacefeedface',
+      txHash: '0xc480941a588f513a6f4ecbcee0826ea66147b0f68488131572522830b4ac60fb',
+    });
+    mockGetActivityHistory.mockRejectedValueOnce(new Error(bigBody(T)));
+    const result = await handleGetTransactionHistory({});
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain(PH);
+    expect(result.content[0]!.text).not.toContain(CANARY);
   });
 });

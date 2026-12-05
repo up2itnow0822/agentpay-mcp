@@ -23,6 +23,7 @@ import { handleVerifyAgentIdentity, handleGetReputation } from '../src/tools/ide
 import { ERC8004Client, ReputationClient } from 'agentwallet-sdk'
 import { getAddress } from 'viem'
 import { UNTRUSTED_BODY_BEGIN } from '../src/utils/format.js'
+import { SCRUB_BUDGET_PLACEHOLDER, SCRUB_WITHHOLD_THRESHOLD_BYTES } from '../src/utils/scrub-bounds.js'
 
 const MockERC8004Client = vi.mocked(ERC8004Client)
 const MockReputationClient = vi.mocked(ReputationClient)
@@ -174,5 +175,28 @@ describe('get_reputation', () => {
     expect(result.isError).toBe(true)
     expect(result.content[0].text).toContain('get_reputation failed')
     expect(result.content[0].text).toContain('Reputation contract not found')
+  })
+})
+
+describe('CTO-116 / SO F1 identity withhold isError', () => {
+  const T = SCRUB_WITHHOLD_THRESHOLD_BYTES
+  const PH = SCRUB_BUDGET_PLACEHOLDER
+  const CANARY = 'zqIDCANARY116_' + 'ABCDEFGH0123456789'
+
+  it('verify_agent_identity returns isError when untrusted metadata is T bytes or more', async () => {
+    MockERC8004Client.mockImplementation(
+      () =>
+        ({
+          lookupAgentByOwner: vi.fn().mockResolvedValue({
+            ...MOCK_IDENTITY,
+            agentURI: CANARY + 'u'.repeat(T),
+          }),
+        }) as never
+    )
+    const result = await handleVerifyAgentIdentity({ agentAddress: OWNER })
+    const text = result.content.map((c) => c.text).join('\n')
+    expect(result.isError).toBe(true)
+    expect(text).toContain(PH)
+    expect(text).not.toContain(CANARY)
   })
 })
