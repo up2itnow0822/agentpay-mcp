@@ -324,18 +324,33 @@ function maskTrailingChainedTokens(line: string): string {
     .replace(/(password\s*=\s*\[redacted\])([;,])([A-Za-z0-9._-]+)/gi, '$1$2[redacted]')
 }
 
-function takeUnquotedValue(text: string, start: number): { value: string; end: number } {
+function takeUnquotedValue(
+  text: string,
+  start: number,
+  progress?: (at: number) => void
+): { value: string; end: number } {
   let i = start
+  let next = start + 65536
   while (i < text.length) {
     const ch = text[i]!
     if (ch === ';' || ch === ',' || ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') break
     i++
+    if (progress && i >= next) {
+      progress(i)
+      next = i + 65536
+    }
   }
   return { value: text.slice(start, i), end: i }
 }
 
-function takeQuotedValue(text: string, start: number, quote: '"' | "'"): { value: string; end: number } {
+function takeQuotedValue(
+  text: string,
+  start: number,
+  quote: '"' | "'",
+  progress?: (at: number) => void
+): { value: string; end: number } {
   let i = start + 1
+  let next = start + 65536
   while (i < text.length) {
     const ch = text[i]!
     if (ch === '\\' && i + 1 < text.length) {
@@ -344,6 +359,10 @@ function takeQuotedValue(text: string, start: number, quote: '"' | "'"): { value
     }
     if (ch === quote) return { value: text.slice(start, i + 1), end: i + 1 }
     i++
+    if (progress && i >= next) {
+      progress(i)
+      next = i + 65536
+    }
   }
   return { value: text.slice(start), end: text.length }
 }
@@ -390,6 +409,26 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
     i = to
     if (atBoundary) tick()
   }
+  let scanFrom = -1
+  let scanBytes = 0
+  let lastScan = 0
+  const progressScan = (at: number): void => {
+    if (at <= i) return
+    if (scanFrom !== i) {
+      scanFrom = i
+      scanBytes = 0
+      lastScan = i
+    }
+    if (at > lastScan) {
+      scanBytes += utf8LenRange(text, lastScan, at)
+      lastScan = at
+    }
+    const b = bytes + scanBytes
+    if (ctx?.checkMidPass && b >= nextCheck) {
+      ctx.checkMidPass(b)
+      nextCheck = (Math.floor(b / SCRUB_MID_PASS_CHECK_BYTES) + 1) * SCRUB_MID_PASS_CHECK_BYTES
+    }
+  }
   while (i < len) {
     const midWord =
       i > 0 &&
@@ -428,7 +467,7 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
     let valEnd = j
     let masked = false
     if (text[j] === '"' || text[j] === "'") {
-      const quoted = takeQuotedValue(text, j, text[j] as '"' | "'")
+      const quoted = takeQuotedValue(text, j, text[j] as '"' | "'", progressScan)
       valEnd = quoted.end
       if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
         parts.push(`${rawKey}${sepThrough}[redacted]`)
@@ -469,15 +508,210 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
   return parts.join('')
 }
 
-function maskSensitiveLines(text: string): string {
+
+function tryJsonStringPair(
+  text: string,
+  q: number,
+  keyParsedArg?: { raw: string; end: number } | null
+): { end: number; out: string | null } | null {
+  if (text[q] !== '"') return null
+  const keyParsed = keyParsedArg ?? parseJsonString(text, q)
+  if (!keyParsed) return null
+  let j = skipWs(text, keyParsed.end)
+  if (text[j] !== ':') return null
+  j = skipWs(text, j + 1)
+  if (text[j] !== '"') return null
+  const valParsed = parseJsonString(text, j)
+  if (!valParsed) return null
+  const rawVal = valParsed.raw
+  const rawKey = keyParsed.raw
+  // Keys shorter than 4 with no escapes match the KV shortNonSecret rule.
+  if (rawKey.length < 4 && !rawKey.includes('\\') && !rawKey.includes('%')) {
+    return { end: valParsed.end, out: null }
+  }
+  const key = decodeJsonKey(rawKey)
+  const already = rawVal === '[redacted]' || rawVal.startsWith('[redacted-')
+  if (!already && !isR6SetCookieHeaderKey(key) && isSensitiveTextKeyName(key)) {
+    const escapedKey = JSON.stringify(key).slice(1, -1)
+    return { end: valParsed.end, out: `"${escapedKey}":"[redacted]"` }
+  }
+  return { end: valParsed.end, out: null }
+}
+
+/** Single-pass JSON-string + key=value mask; mid-pass ticks every 64 KiB at token boundaries. */
+function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMidPass'>): string {
+  const needKv = text.includes(':') || text.includes('=')
+  let needJson = text.includes('"')
+  if (!needKv && !needJson) return text
+  const parts: string[] = []
+  let i = 0
+  let copied = 0
+  const len = text.length
+  let bytes = 0
+  let nextCheck = SCRUB_MID_PASS_CHECK_BYTES
+  const tick = (): void => {
+    if (!ctx?.checkMidPass) return
+    if (bytes >= nextCheck) {
+      ctx.checkMidPass(bytes)
+      nextCheck = (Math.floor(bytes / SCRUB_MID_PASS_CHECK_BYTES) + 1) * SCRUB_MID_PASS_CHECK_BYTES
+    }
+  }
+  const advance = (to: number, atBoundary: boolean): void => {
+    bytes += utf8LenRange(text, i, to)
+    i = to
+    if (atBoundary) tick()
+  }
+  const flushTo = (to: number): void => {
+    if (to > copied) {
+      parts.push(text.slice(copied, to))
+      copied = to
+    }
+  }
+  const emitMasked = (from: number, to: number, masked: string): void => {
+    flushTo(from)
+    parts.push(masked)
+    copied = to
+  }
+  let scanFrom = -1
+  let scanBytes = 0
+  let lastScan = 0
+  const progressScan = (at: number): void => {
+    if (at <= i) return
+    if (scanFrom !== i) {
+      scanFrom = i
+      scanBytes = 0
+      lastScan = i
+    }
+    if (at > lastScan) {
+      scanBytes += utf8LenRange(text, lastScan, at)
+      lastScan = at
+    }
+    const b = bytes + scanBytes
+    if (ctx?.checkMidPass && b >= nextCheck) {
+      ctx.checkMidPass(b)
+      nextCheck = (Math.floor(b / SCRUB_MID_PASS_CHECK_BYTES) + 1) * SCRUB_MID_PASS_CHECK_BYTES
+    }
+  }
+  while (i < len) {
+    if (needJson && text[i] === '"') {
+      const keyParsed = parseJsonString(text, i)
+      if (!keyParsed) {
+        needJson = false
+      } else {
+        const pair = tryJsonStringPair(text, i, keyParsed)
+        if (pair) {
+          if (pair.out !== null) emitMasked(i, pair.end, pair.out)
+          advance(pair.end, true)
+          continue
+        }
+      }
+    }
+    const midWord =
+      i > 0 &&
+      isWordCharCode(text.charCodeAt(i - 1)) &&
+      isWordCharCode(text.charCodeAt(i))
+    if (midWord) {
+      let k = i + 1
+      while (k < len && isWordCharCode(text.charCodeAt(k))) k++
+      advance(k, true)
+      continue
+    }
+    if (!needKv) {
+      advance(i + 1, true)
+      continue
+    }
+    const keyInfo = readKeyAt(text, i)
+    if (!keyInfo) {
+      advance(i + 1, true)
+      continue
+    }
+    let j = skipWs(text, keyInfo.end)
+    if (j >= len || (text[j] !== ':' && text[j] !== '=')) {
+      advance(keyInfo.end, true)
+      continue
+    }
+    j++
+    j = skipWs(text, j)
+    if (j >= len) {
+      advance(len, true)
+      break
+    }
+    const rawKey = keyInfo.key
+    const sepThrough = text.slice(keyInfo.end, j)
+    const shortNonSecret = rawKey.length < 4 && !rawKey.includes('%')
+    const norm = shortNonSecret ? '' : normalizeSensitiveKeyName(decodeWireKeyName(rawKey))
+    let valEnd = j
+    let masked: string | null = null
+    if (text[j] === '"' || text[j] === "'") {
+      const quoted = takeQuotedValue(text, j, text[j] as '"' | "'", progressScan)
+      valEnd = quoted.end
+      if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
+        masked = `${rawKey}${sepThrough}[redacted]`
+      }
+    } else if (!shortNonSecret && SENSITIVE_KV_TO_EOL.has(norm)) {
+      if (norm === 'seed' && endsWithRandomSpace(text, i)) {
+        advance(i + 1, false)
+        continue
+      }
+      const lineEnd = text.indexOf('\n', j)
+      valEnd = lineEnd < 0 ? len : lineEnd
+      if (!isR6SetCookieHeaderKey(rawKey)) {
+        masked = `${rawKey}${sepThrough}[redacted]`
+      }
+    } else if (!shortNonSecret && normalizeSensitiveKeyName(rawKey) === 'setcookie') {
+      const lineEnd = text.indexOf('\n', j)
+      valEnd = lineEnd < 0 ? len : lineEnd
+      masked = maskSetCookieKeyedValue(rawKey, text.slice(j, valEnd).trimEnd(), sepThrough)
+    } else if (!shortNonSecret && !isR6SetCookieHeaderKey(rawKey) && isSensitiveTextKeyName(rawKey)) {
+      const unquoted = takeUnquotedValue(text, j)
+      valEnd = unquoted.end
+      masked = `${rawKey}${sepThrough}[redacted]`
+    } else {
+      valEnd = takeUnquotedValue(text, j).end
+    }
+    if (masked !== null) {
+      let end = valEnd
+      let n = 1
+      const follow = '\n' + rawKey + sepThrough
+      const followLen = follow.length
+      if (valEnd >= len || text[valEnd] === '\n' || text[valEnd] === '\r') {
+        while (end + followLen <= len && text.startsWith(follow, end)) {
+          const after = end + followLen
+          if (after < len && text[after] !== '\n' && text[after] !== '\r') break
+          end = after
+          n++
+        }
+      }
+      const packed = n === 1 ? masked : masked + ('\n' + masked).repeat(n - 1)
+      emitMasked(i, end, packed)
+      advance(end, true)
+      continue
+    }
+    advance(valEnd, true)
+  }
+  flushTo(len)
+  return parts.join('')
+}
+
+function maskSensitiveLines(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMidPass'>): string {
   if (!text.includes('password') || !text.includes('[redacted]')) return text
   if (!text.includes('\n')) return maskTrailingChainedTokens(text)
+  let next = SCRUB_MID_PASS_CHECK_BYTES
+  const tick = (bytes: number): void => {
+    if (ctx?.checkMidPass && bytes >= next) {
+      ctx.checkMidPass(bytes)
+      next = (Math.floor(bytes / SCRUB_MID_PASS_CHECK_BYTES) + 1) * SCRUB_MID_PASS_CHECK_BYTES
+    }
+  }
   const parts: string[] = []
   let start = 0
+  let bytes = 0
   while (start <= text.length) {
     const nl = text.indexOf('\n', start)
     const end = nl < 0 ? text.length : nl
     parts.push(maskTrailingChainedTokens(text.slice(start, end)))
+    bytes += Buffer.byteLength(text.slice(start, end + (nl < 0 ? 0 : 1)), 'utf8')
+    tick(bytes)
     if (nl < 0) break
     start = nl + 1
   }
@@ -490,8 +724,7 @@ export function maskSensitiveTextFields(
 ): string {
   if (!text) return text
   const run = ctx?.runPass ?? ((_n: string, work: () => string) => work())
-  let out = run('maskJsonStringFields', () => maskJsonStringFields(text))
-  out = run('maskKvFieldsLinear', () => maskKvFieldsLinear(out, ctx))
-  out = run('maskSensitiveLines', () => maskSensitiveLines(out))
+  let out = run('maskJsonAndKvFieldsLinear', () => maskJsonAndKvFieldsLinear(text, ctx))
+  out = run('maskSensitiveLines', () => maskSensitiveLines(out, ctx))
   return out
 }

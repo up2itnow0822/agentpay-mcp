@@ -82,6 +82,10 @@ export function emitScrubBudgetExceeded(): void {
 export type ScrubPassTiming = { name: string; ms: number }
 export let lastScrubPassTimings: ScrubPassTiming[] = []
 
+/** Elapsed ms of each 64 KiB mid-pass interval (token-boundary samples). */
+export type ScrubIntervalTiming = { offset: number; ms: number }
+export let lastScrubIntervalMs: ScrubIntervalTiming[] = []
+
 /** Kind of the most recent deadline sample. Tests use mid-pass to trip an injected clock. */
 export type ScrubCheckKind = 'boundary' | 'mid-pass'
 export let lastScrubCheckKind: ScrubCheckKind | undefined
@@ -94,13 +98,24 @@ export type ScrubDeadlineCtx = {
   runPass: <T>(name: string, work: () => T) => T
 }
 
+/** Cap path (no scan): record one interval so 1 MiB shapes still have evidence. */
+export function notePreScrubCap(inputBytes: number, capCheckMs: number): void {
+  lastScrubPassTimings = [{ name: 'pre_scrub_cap', ms: capCheckMs }]
+  lastMidPassCheckOffsets = [inputBytes]
+  lastScrubIntervalMs = [{ offset: inputBytes, ms: capCheckMs }]
+  lastScrubCheckKind = 'boundary'
+}
+
 export function createDeadlineCtx(deadlineMs: number): ScrubDeadlineCtx {
+  lastScrubCheckKind = undefined
+  lastMidPassCheckOffsets = []
+  lastScrubIntervalMs = []
   const start = scrubNow()
   const deadlineNs = BigInt(deadlineMs) * 1_000_000n
   const timings: ScrubPassTiming[] = []
   lastScrubPassTimings = timings
-  lastMidPassCheckOffsets = []
-  lastScrubCheckKind = undefined
+  let intervalT0 = start
+  let recordMidPassOffsets = true
   const check = (): void => {
     lastScrubCheckKind = 'boundary'
     if (scrubNow() - start > deadlineNs) {
@@ -109,8 +124,11 @@ export function createDeadlineCtx(deadlineMs: number): ScrubDeadlineCtx {
   }
   const checkMidPass = (inputOffset: number): void => {
     lastScrubCheckKind = 'mid-pass'
-    lastMidPassCheckOffsets.push(inputOffset)
-    if (scrubNow() - start > deadlineNs) {
+    if (recordMidPassOffsets) lastMidPassCheckOffsets.push(inputOffset)
+    const now = scrubNow()
+    lastScrubIntervalMs.push({ offset: inputOffset, ms: Number(now - intervalT0) / 1e6 })
+    intervalT0 = now
+    if (now - start > deadlineNs) {
       throw new ScrubBudgetExceededError()
     }
   }
@@ -120,7 +138,9 @@ export function createDeadlineCtx(deadlineMs: number): ScrubDeadlineCtx {
     runPass: <T>(name: string, work: () => T): T => {
       check()
       const t0 = scrubNow()
+      intervalT0 = t0
       const result = work()
+      recordMidPassOffsets = false
       timings.push({ name, ms: Number(scrubNow() - t0) / 1e6 })
       return result
     },

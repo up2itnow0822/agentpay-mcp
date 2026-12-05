@@ -5,6 +5,7 @@ import {
   ScrubBudgetExceededError,
   createDeadlineCtx,
   emitScrubBudgetExceeded,
+  notePreScrubCap,
   resolveScrubCapBytes,
   resolveScrubDeadlineMs,
   type ScrubDeadlineCtx,
@@ -46,9 +47,12 @@ export function applyPostScrubTailDrop(input: string, scrubbed: string, capBytes
 }
 
 export function runScrubWithBounds(text: string, scrub: (s: string, ctx: ScrubDeadlineCtx) => string): string {
+  const capT0 = typeof process.hrtime !== 'undefined' ? process.hrtime.bigint() : 0n
   const cap = resolveScrubCapBytes()
   const bytes = utf8ByteLength(text)
   if (bytes > cap) {
+    const capMs = capT0 ? Number((typeof process.hrtime !== 'undefined' ? process.hrtime.bigint() : capT0) - capT0) / 1e6 : 0
+    notePreScrubCap(bytes, capMs)
     emitScrubBudgetExceeded()
     return SCRUB_BUDGET_PLACEHOLDER
   }
