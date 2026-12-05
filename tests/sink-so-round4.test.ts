@@ -175,9 +175,20 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
           into.set(t.name, arr)
         }
       }
+      // Each of the 5 runs estimates t(128 KiB) as the median of 8 invocations so
+      // the ratio is not dominated by sub-millisecond scheduling noise.
+      const SMALL_BATCH = 8
       for (let r = 0; r < 5; r++) {
-        safeText(input128)
-        push(samples128, scrubBounds.lastScrubPassTimings)
+        const run128 = new Map<string, number[]>()
+        for (let k = 0; k < SMALL_BATCH; k++) {
+          safeText(input128)
+          push(run128, scrubBounds.lastScrubPassTimings)
+        }
+        for (const [pass, xs] of run128) {
+          const arr = samples128.get(pass) ?? []
+          arr.push(median(xs))
+          samples128.set(pass, arr)
+        }
         safeText(input1m)
         push(samples1m, scrubBounds.lastScrubPassTimings)
       }
