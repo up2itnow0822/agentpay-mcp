@@ -20,6 +20,10 @@ const KB200 = 200 * 1024
 const MIB1 = 1024 * 1024
 const BAR_200KB_MS = 100
 const BAR_1MIB_MS = 250
+/** Joint ruling: slowest 64 KiB interval on the runner must be <= 50 ms. */
+const BAR_INTERVAL_MS = 50
+/** Placeholder path may use 250 ms plus one 64 KiB interval (capped at BAR_INTERVAL_MS). */
+const BAR_1MIB_PLACEHOLDER_MS = BAR_1MIB_MS + BAR_INTERVAL_MS
 /** Wall bound so an unfixed super-linear case fails instead of hanging the suite. */
 const TIMING_TEST_TIMEOUT_MS = 8_000
 
@@ -121,6 +125,7 @@ const LINEARITY_MAX_RATIO = 12
 type BoundsExt = {
   lastScrubCheckKind?: 'boundary' | 'mid-pass'
   lastMidPassCheckOffsets?: number[]
+  lastScrubIntervalMs?: Array<{ offset: number; ms: number }>
   SCRUB_MID_PASS_CHECK_BYTES?: number
   subscribeScrubBudgetEvents?: (listener: (event: { type: string }) => void) => () => void
   _setScrubNowForTests?: (fn?: () => bigint) => void
@@ -257,6 +262,50 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
     }
     expect(leaks, leaks.join('; ')).toEqual([])
   })
+
+  it('deadline-straddle: forced mid-pass trip returns only the placeholder (0 leaks, no mixed output)', () => {
+    const ext = scrubBounds as BoundsExt
+    const setNow = ext._setScrubNowForTests
+    expect(typeof setNow).toBe('function')
+    const checkBytes = ext.SCRUB_MID_PASS_CHECK_BYTES ?? MID_PASS_CHECK
+    const ph = placeholder()
+    const rows: Array<{ name: string; secret: string; text: string }> = []
+    const mk = (name: string, secret: string, wrap: (pad: string, mid: string, after: string) => string) => {
+      const before = 'A'.repeat(8) + secret + 'B'.repeat(8)
+      const acrossLead = secret.slice(0, 8)
+      const acrossRest = secret.slice(8)
+      const after = 'C'.repeat(8) + secret + 'D'.repeat(8)
+      // Lay out: [pad][before][acrossLead][checkpoint][acrossRest][after] and again at 2*check
+      const prefixLen = checkBytes - Buffer.byteLength(before + acrossLead, 'utf8')
+      const pad = 'x'.repeat(Math.max(0, prefixLen))
+      const mid = before + acrossLead + acrossRest + after
+      // second checkpoint block
+      const once = pad + mid
+      const need = checkBytes * 2
+      const filler = 'x'.repeat(Math.max(0, need - Buffer.byteLength(once, 'utf8') - Buffer.byteLength(mid, 'utf8')))
+      const text = wrap(pad, mid, filler + mid)
+      rows.push({ name, secret, text })
+    }
+    mk('kv', 'zqDSTRKV0123456789ABCDEF', (pad, mid, rest) => pad + '\npassword=' + mid + rest)
+    mk('userinfo', 'zqDSTRPASS0123456789', (pad, mid, rest) => pad + ' alice:' + mid + '@rpc.example.test ' + rest)
+    mk('url', 'zqDSTRURL0123456789abcdefABCDEF0123', (pad, mid, rest) => pad + 'https://rpc.example.test/v2/' + mid + ' ' + rest)
+    mk('jwt', 'zqDSTRJWT0123456789abcdef', (pad, mid, rest) => pad + 'eyJhbGciOiJub25lIiwiYWxnIjoi' + mid + '.e30.sig ' + rest)
+    mk('mnemonic', 'zqDSTRMN0123456789', (pad, mid, rest) => pad + ' abandon ability able about above absent absorb abstract absurd ' + mid + ' abuse access accident ' + rest)
+    mk('cookie', 'zqDSTRCK0123456789ABCDEF', (pad, mid, rest) => pad + '\ncookie: sid=' + mid + rest)
+    const leaks: string[] = []
+    for (const { name, secret, text } of rows) {
+      setNow!(() => (ext.lastScrubCheckKind === 'mid-pass' ? 1_000_000_000n : 0n))
+      const out = safeText(text)
+      setNow!(undefined)
+      if (out !== ph) leaks.push(`${name} not exact placeholder (len=${out.length}, mix=${out !== ph})`)
+      if (out.includes(secret.slice(0, 8))) leaks.push(`${name} leaked 8-char prefix`)
+      // Mixed: any raw-looking residue plus a redaction marker, or anything but exact placeholder
+      if (out !== ph && (out.includes('[redacted]') || out.includes(secret.slice(0, 4)))) {
+        leaks.push(`${name} mixed scrubbed and raw text`)
+      }
+    }
+    expect(leaks, leaks.join('; ')).toEqual([])
+  })
 })
 
 describe('SO round 4 B1 timing (all 66 families)', () => {
@@ -273,14 +322,24 @@ describe('SO round 4 B1 timing (all 66 families)', () => {
   )
 
   it.each(CASE_NAMES)(
-    '%s at 1 MiB finishes under 250 ms',
+    '%s at 1 MiB completes in 250 ms or returns the exact placeholder within 250 ms plus one 64 KiB interval',
     { timeout: TIMING_TEST_TIMEOUT_MS },
     (name) => {
       const input = buildCase(name, MIB1)
+      let out = ''
       const ms = elapsedMs(() => {
-        safeText(input)
+        out = safeText(input)
       })
-      expect(ms).toBeLessThan(BAR_1MIB_MS)
+      const intervals = (scrubBounds as BoundsExt).lastScrubIntervalMs
+      expect(Array.isArray(intervals) && intervals.length > 0, `${name} recorded 64 KiB intervals`).toBe(true)
+      const maxInterval = (intervals ?? []).reduce((m, r) => Math.max(m, r.ms), 0)
+      expect(maxInterval, `${name} slowest 64 KiB interval ${maxInterval.toFixed(2)} ms`).toBeLessThanOrEqual(BAR_INTERVAL_MS)
+      if (out === placeholder()) {
+        expect(out).toBe(placeholder())
+        expect(ms, `${name} placeholder wall ${ms.toFixed(1)} ms`).toBeLessThanOrEqual(BAR_1MIB_PLACEHOLDER_MS)
+      } else {
+        expect(ms, `${name} complete scrub ${ms.toFixed(1)} ms`).toBeLessThanOrEqual(BAR_1MIB_MS)
+      }
     }
   )
 })

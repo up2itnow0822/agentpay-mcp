@@ -16,6 +16,7 @@ import {
   guardToolCall,
   redactToolResult,
 } from '../src/utils/tool-guard.js'
+import * as scrubBounds from '../src/utils/scrub-bounds.js'
 
 const SECRET = 'FAKEsecretPATHnotreal'
 const ROOT = join(import.meta.dirname, '..')
@@ -270,5 +271,57 @@ describe('S1: dispatcher boundary', () => {
     expect(src).toMatch(/CallToolRequestSchema,[^\n]*\n[\s\S]{0,200}guardToolCall\(request\.params\?\.name, \(\) => routeToolCall\(request\)\)/)
     expect(src).not.toMatch(/return handle[A-Z]/)
     expect((src.match(/return await handle[A-Z]/g) ?? []).length).toBeGreaterThanOrEqual(28)
+  })
+})
+
+describe('CTO: tripped scrub after payment is non-retryable and keeps the record', () => {
+  afterEach(() => {
+    const reset = (scrubBounds as { _setScrubNowForTests?: (fn?: () => bigint) => void })._setScrubNowForTests
+    reset?.(undefined)
+  })
+
+  it('never re-signs or retries, keeps the payment record, and returns isError with the exact placeholder', async () => {
+    const paymentRecords = new Map<string, { hash: string; amount: string }>()
+    let signs = 0
+    const intentKey = 'send:test:intent'
+    const secret = 'zqPAYTRIP0123456789ABCDEF'
+    const bodyUnit = `password=${secret}\n`
+    const huge = bodyUnit.repeat(Math.ceil((64 * 1024 * 2) / bodyUnit.length))
+
+    const handler = async () => {
+      if (paymentRecords.has(intentKey)) {
+        // Intent already settled: replay the record, do not sign again.
+        const rec = paymentRecords.get(intentKey)!
+        return {
+          content: [{ type: 'text' as const, text: `settled ${rec.hash} ${huge}` }],
+        }
+      }
+      signs += 1
+      paymentRecords.set(intentKey, { hash: '0xabcdeffeed', amount: '1.00' })
+      return {
+        content: [{ type: 'text' as const, text: `settled 0xabcdeffeed ${huge}` }],
+      }
+    }
+
+    const ext = scrubBounds as {
+      lastScrubCheckKind?: 'boundary' | 'mid-pass'
+      _setScrubNowForTests?: (fn?: () => bigint) => void
+    }
+    ext._setScrubNowForTests?.(() => (ext.lastScrubCheckKind === 'mid-pass' ? 1_000_000_000n : 0n))
+
+    const first = await guardToolCall('send_payment', handler)
+    expect(first.isError).toBe(true)
+    expect(first.content).toHaveLength(1)
+    expect(first.content[0]!.text).toBe(REDACTION_GUARD_ERROR_TEXT)
+    expect(first.content[0]!.text).not.toContain(secret)
+    expect(signs).toBe(1)
+    expect(paymentRecords.get(intentKey)).toEqual({ hash: '0xabcdeffeed', amount: '1.00' })
+
+    const second = await guardToolCall('send_payment', handler)
+    expect(second.isError).toBe(true)
+    expect(second.content[0]!.text).toBe(REDACTION_GUARD_ERROR_TEXT)
+    expect(second.content[0]!.text).not.toContain(secret)
+    expect(signs, 'a retry must not re-sign').toBe(1)
+    expect(paymentRecords.get(intentKey)).toEqual({ hash: '0xabcdeffeed', amount: '1.00' })
   })
 })
