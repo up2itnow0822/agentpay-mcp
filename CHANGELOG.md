@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [Unreleased] — 5.0.x
 
 ### Security
 - **SEC-20261105-02:** Single redacting output sink (`src/utils/sink.ts`). MCP tool
@@ -16,8 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Tool dispatch is wrapped in `guardToolCall`; examples vendor the same redact core.
   Proved by `tests/output-sink.test.ts`, `tests/redact.test.ts`, `tests/tool-guard.test.ts`,
   and `tests/stdio-protocol-mode.test.ts`.
+- Temporary npm override pins `ws` to `8.23.1` (GHSA-37g9-w4hg-h9qr) while
+  `viem` stays exactly `2.57.4`. The real fix is: `agentwallet-sdk` ships
+  `viem >= 2.58.10`, then agentpay-mcp bumps `agentwallet-sdk` and drops this
+  override (8.0.0 queue; https://github.com/up2itnow0822/agentpay-mcp/issues/114).
 
-------
+---
 
 ## [5.0.0] - 2026-10-25
 
