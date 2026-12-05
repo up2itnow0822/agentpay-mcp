@@ -757,6 +757,86 @@ function isMnemonicDigit(code: number): boolean {
 function redactMnemonics(text: string, ctx?: ScrubDeadlineCtx): string {
   const BIP39 = bip39Words()
   const tick = makeMidPassTick(ctx)
+  const len0 = text.length
+  // Cheap linear probe: if no whitespace-linked 12-word run exists, skip the
+  // allocating streamer. Still mid-pass tick every 64 KiB.
+  {
+    let p = 0
+    let streak = 0
+    let prevEnd = -1
+    let bytes = 0
+    let marked = 0
+    const bump = (to: number): void => {
+      if (to > marked) {
+        bytes += utf8LenRange(text, marked, to)
+        marked = to
+        tick(bytes)
+      }
+    }
+    while (p < len0) {
+      const c = text.charCodeAt(p)
+      if (!isMnemonicLetter(c) && !isMnemonicDigit(c)) {
+        p++
+        continue
+      }
+      let letterAt = p
+      let start = p
+      if (isMnemonicDigit(c)) {
+        let k = p
+        while (k < len0 && isMnemonicDigit(text.charCodeAt(k))) k++
+        if (k < len0 && (text[k] === '.' || text[k] === ')')) {
+          k++
+          let s = k
+          while (s < len0 && isMnemonicWs(text.charCodeAt(s))) s++
+          letterAt = s
+          start = p
+        } else {
+          p = k
+          while (p < len0 && (isMnemonicLetter(text.charCodeAt(p)) || isMnemonicDigit(text.charCodeAt(p)))) p++
+          streak = 0
+          prevEnd = -1
+          bump(p)
+          continue
+        }
+      }
+      if (letterAt >= len0 || !isMnemonicLetter(text.charCodeAt(letterAt))) {
+        p++
+        streak = 0
+        prevEnd = -1
+        continue
+      }
+      let w = letterAt
+      while (w < len0 && isMnemonicLetter(text.charCodeAt(w))) w++
+      const n = w - letterAt
+      const rightOk = w >= len0 || !(isMnemonicLetter(text.charCodeAt(w)) || isMnemonicDigit(text.charCodeAt(w)))
+      if (n >= 3 && n <= 8 && rightOk) {
+        if (prevEnd >= 0) {
+          let ws = true
+          for (let q = prevEnd; q < start; q++) {
+            if (!isMnemonicWs(text.charCodeAt(q))) {
+              ws = false
+              break
+            }
+          }
+          streak = ws ? streak + 1 : 1
+        } else {
+          streak = 1
+        }
+        prevEnd = w
+        p = w
+        bump(p)
+        if (streak >= 12) break
+      } else {
+        p = w
+        while (p < len0 && (isMnemonicLetter(text.charCodeAt(p)) || isMnemonicDigit(text.charCodeAt(p)))) p++
+        streak = 0
+        prevEnd = -1
+        bump(p)
+      }
+    }
+    bump(len0)
+    if (streak < 12) return text
+  }
   const parts: string[] = []
   let i = 0
   let bytes = 0
