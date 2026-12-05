@@ -58,6 +58,7 @@ cannot be changed through MCP:
 | `AGENTPAY_STATE_DIR` | unset | Directory for the fsync'd spend-intent journal; locks and keyed settlements survive restarts, and the journal is compacted to its live state automatically. One process owns the directory at a time (`spend-intents.lock`). If the journal cannot be read or fsync'd, or another live process owns the directory, value movement is refused |
 | `AGENTPAY_ALLOWED_PRIVATE_HOSTS` | unset | Comma-separated hosts whose private address may be reached by outbound requests |
 | `AGENTPAY_ALLOW_PRIVATE_NETWORK` | off | Development only: permit private destinations and plain `http` |
+| `AGENTPAY_ENABLE_BRIDGE_USDC` | off | Exactly `1` lists `bridge_usdc`; any other value (`true`, `yes`, `0`, empty, unset) leaves it unregistered, and a call is rejected as an unknown tool. Even when listed, every 5.0.x call is rejected (`bridge_usdc unavailable until 8.0.0`) with no signer, wallet or network call; the real bridge ships in 8.0.0. Independent of `AGENTPAY_ALLOW_UNPOLICED_SPEND` |
 
 Without at least one `AGENTPAY_POLICY_*` variable, or
 `AGENTPAY_ALLOW_UNPOLICED_SPEND=1`, every value-moving tool refuses to spend.
@@ -137,8 +138,10 @@ These boundaries matter more than the feature list:
   socket pinned to the validated address, no automatic redirects, and
   response bodies capped at 2 MiB (1 MiB rendered).
 - `send_payment`, `send_token`, `create_escrow`,
-  `swap_tokens` and `bridge_usdc` (registered for schema compatibility but
-  **disabled in MCP 5.0.0 route A** — no on-chain swap or CCTP via the tool),
+  `swap_tokens` and `bridge_usdc` (`swap_tokens` is listed but
+  **disabled in MCP 5.0.0 route A**; `bridge_usdc` is **default-off** — not listed
+  unless `AGENTPAY_ENABLE_BRIDGE_USDC=1`, and rejected even then until 8.0.0 — so
+  neither performs an on-chain swap or CCTP via the tool),
   `x402_pay`, and `x402_session_start` run inside a spend intent. Identical retries replay;
   `idempotencyKey` distinguishes equal payments; an unclear post-broadcast
   outcome locks the intent with no timer. Locks are process-local unless

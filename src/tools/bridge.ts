@@ -1,10 +1,15 @@
 /**
  * bridge.ts — bridge_usdc tool.
  *
- * Route A (MCP 5.0.0): the MCP handler is DISABLED — schema retained, no
- * on-chain CCTP execution via the tool surface. Execution logic lives in
- * `handleBridgeUsdcExecution` (see bridge-usdc-execution.ts) for tests and a
- * future re-enable.
+ * Default-off and fail-closed in 5.0.x (SEC-20261204-01 / Bill D-18).
+ *
+ * The tool is registered and listed ONLY when AGENTPAY_ENABLE_BRIDGE_USDC is
+ * exactly "1" (see utils/tool-registry.ts, the registry both tools/list and the
+ * dispatcher read). Even then the MCP handler is a stub that rejects every call
+ * with "bridge_usdc unavailable until 8.0.0": no signer, wallet, RPC or network
+ * call, and it never reads AGENTPAY_ALLOW_UNPOLICED_SPEND. Execution logic
+ * lives in `handleBridgeUsdcExecution` (bridge-usdc-execution.ts) for tests and
+ * the 8.0.0 re-enable; it is not wired to the MCP dispatcher.
  */
 import { z } from 'zod'
 import { textContent, formatError } from '../utils/format.js'
@@ -51,8 +56,9 @@ export const bridgeUsdcTool = {
   name: 'bridge_usdc',
   description:
     'Bridge USDC across chains using Circle\'s CCTP V2 protocol. ' +
-    'DISABLED in AgentPay MCP 5.0.0 (route A): the tool is registered for schema ' +
-    'compatibility and returns a disabled error without any on-chain bridge. ' +
+    'UNAVAILABLE until 8.0.0 (default-off in AgentPay MCP 5.0.x): listed only when ' +
+    'AGENTPAY_ENABLE_BRIDGE_USDC=1, and even then every call is rejected without any ' +
+    'on-chain bridge, signer or network call. ' +
     'Supported chains when re-enabled: base, ethereum, optimism, arbitrum, polygon, ' +
     'avalanche, linea, unichain, sonic, worldchain.',
   inputSchema: {
@@ -84,14 +90,15 @@ export const bridgeUsdcTool = {
 
 // ─── Handler ───────────────────────────────────────────────────────────────
 
-/** MCP tool surface: route A disabled (no on-chain call). */
+/** MCP tool surface: fail-closed stub (no signer, wallet, RPC or network call; reads no env). */
 export async function handleBridgeUsdc(
   _input: BridgeUsdcInput
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
   try {
     throw new DefiniteSpendFailure(
-      'bridge_usdc is disabled in AgentPay MCP 5.0.0 (route A). ' +
-        'The tool keeps its schema for compatibility; no on-chain CCTP bridge is performed.'
+      'bridge_usdc unavailable until 8.0.0. ' +
+        'bridge_usdc is disabled in AgentPay MCP 5.0.0 (route A). ' +
+        'No signer, wallet, RPC or network call is made; no on-chain CCTP bridge is performed.'
     )
   } catch (error: unknown) {
     return {

@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enforce factory wallet binding, x402 term binding, queued-transfer detection, and
   bounded identity broker I/O without requiring an SDK major bump.
 - Upgrading from **4.3.0**: reinstall, set deployment identity env
-  (`AGENT_WALLET_CODE_HASH` or factory binding), expect `swap_tokens` and
-  `bridge_usdc` disabled on the MCP surface (route A), and review x402 pay-to /
+  (`AGENT_WALLET_CODE_HASH` or factory binding), expect `swap_tokens` disabled
+  (route A) and `bridge_usdc` unlisted by default (`AGENTPAY_ENABLE_BRIDGE_USDC`),
+  and review x402 pay-to /
   cap binding requirements on paid tools.
 
 ### STOP (requires agentwallet-sdk 8.x — not in this release)
@@ -27,11 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SwapModule AgentAccount execution path with SDK-enforced output floors (SDK 8).
 
 ### Breaking
-- **Breaking:** `swap_tokens` and `bridge_usdc` are **disabled on the MCP tool
-  surface** (route A) in 5.0.x: handlers return a disabled error with schema
-  retained; no on-chain swap or CCTP execution. Internal execution paths remain
-  for regression tests and a future SDK 8 re-enable. `AGENTPAY_ENABLE_EOA_BRIDGE`
-  is removed (bridge is not env-gated).
+- **Breaking:** `swap_tokens` is **disabled on the MCP tool surface** (route A) in
+  5.0.x: the handler returns a disabled error with schema retained; no on-chain
+  swap. Internal execution paths remain for regression tests and a future SDK 8
+  re-enable.
+- **Breaking:** `bridge_usdc` is **default-off and fail-closed** in 5.0.x
+  (SEC-20261204-01, Bill D-18). It is registered and listed only when
+  `AGENTPAY_ENABLE_BRIDGE_USDC` is exactly `1`; `tools/list` and the dispatcher
+  read one shared registry, so with the flag off (unset, `0`, `true`, empty, any
+  other value) a `bridge_usdc` call is rejected as an unknown tool and no handler
+  runs. With the flag on the handler still rejects every call
+  (`bridge_usdc unavailable until 8.0.0`) with no signer, wallet, RPC or network
+  call, and never reads `AGENTPAY_ALLOW_UNPOLICED_SPEND`. The real bridge ships
+  in 8.0.0. `AGENTPAY_ENABLE_EOA_BRIDGE` is removed and not read. Note: 4.3.0
+  registered `bridge_usdc` unconditionally.
 
 ### Security (SDK 7 wrappers)
 - ERC-20 `Transfer` receipt matching uses the canonical viem `encodeEventTopics`
@@ -44,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Token transfers classify queued owner-approval outcomes from receipts instead
   of reporting "Payment Sent" when nothing moved.
 - Internal bridge execution paths keep attestation guards for regression tests;
-  the MCP `bridge_usdc` tool remains disabled on route A.
+  the MCP `bridge_usdc` tool is default-off and rejects every call until 8.0.0.
 - UAID resolution uses bounded timeout and cache TTL from operator env.
 - `verify_agent_uaid` never sets `verified: true` on 5.0.x; broker attestation and
   raw broker claims only (on-chain ERC-8004 verification deferred to 8.0.0).

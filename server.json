@@ -197,6 +197,13 @@
           "format": "string",
           "isSecret": false,
           "name": "AGENT_WALLET_ALLOW_UNVERIFIED"
+        },
+        {
+          "description": "Exactly \"1\" lists bridge_usdc; any other value leaves it unregistered (unknown tool). Even when listed, every 5.0.x call is rejected (unavailable until 8.0.0) with no signer, wallet or network call. Off by default.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "AGENTPAY_ENABLE_BRIDGE_USDC"
         }
       ]
     }
