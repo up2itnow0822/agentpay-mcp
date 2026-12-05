@@ -5,11 +5,13 @@ import {
   ScrubBudgetExceededError,
   createDeadlineCtx,
   emitScrubBudgetExceeded,
+  enforceWithholdOnSize,
   notePreScrubCap,
   resolveScrubCapBytes,
   resolveScrubDeadlineMs,
   type ScrubDeadlineCtx,
 } from './scrub-bounds.js'
+import * as bounds from './scrub-bounds.js'
 
 export { ScrubBudgetExceededError } from './scrub-bounds.js'
 export {
@@ -47,9 +49,14 @@ export function applyPostScrubTailDrop(input: string, scrubbed: string, capBytes
 }
 
 export function runScrubWithBounds(text: string, scrub: (s: string, ctx: ScrubDeadlineCtx) => string): string {
+  bounds.setLastScrubInvoked(false)
+  const gated = enforceWithholdOnSize(text)
+  if (typeof gated === 'string') {
+    return gated
+  }
   const capT0 = typeof process.hrtime !== 'undefined' ? process.hrtime.bigint() : 0n
   const cap = resolveScrubCapBytes()
-  const bytes = utf8ByteLength(text)
+  const bytes = gated.bytes
   if (bytes > cap) {
     const capMs = capT0 ? Number((typeof process.hrtime !== 'undefined' ? process.hrtime.bigint() : capT0) - capT0) / 1e6 : 0
     notePreScrubCap(bytes, capMs)
@@ -58,9 +65,10 @@ export function runScrubWithBounds(text: string, scrub: (s: string, ctx: ScrubDe
   }
   const ctx = createDeadlineCtx(resolveScrubDeadlineMs())
   try {
-    const out = scrub(text, ctx)
+    bounds.setLastScrubInvoked(true)
+    const out = scrub(gated.proceed, ctx)
     ctx.check()
-    return applyPostScrubTailDrop(text, out, cap)
+    return applyPostScrubTailDrop(gated.proceed, out, cap)
   } catch (e) {
     if (e instanceof ScrubBudgetExceededError) {
       emitScrubBudgetExceeded()

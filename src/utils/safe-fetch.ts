@@ -52,6 +52,8 @@ import {
   type PinnedAddress,
 } from './net-guard.js'
 
+import { SCRUB_BUDGET_PLACEHOLDER, SCRUB_WITHHOLD_THRESHOLD_BYTES } from './scrub-bounds.js'
+
 export { UnsafeDestinationError } from './net-guard.js'
 
 /** Hard ceiling on any response body read through a safe transport. */
@@ -435,31 +437,36 @@ export async function readLimitedText(
   maxBytes: number = MAX_DISPLAY_BODY_BYTES
 ): Promise<LimitedText> {
   if (!response.body) return { text: '', truncated: false, bytes: 0 }
+  // W2: never read past T+1. Crossing T withholds the exact placeholder.
+  // A tighter caller cap below T still truncates as before.
+  const stopAt = Math.min(maxBytes, SCRUB_WITHHOLD_THRESHOLD_BYTES + 1)
   const reader = response.body.getReader()
-  const decoder = new TextDecoder('utf-8')
-  let text = ''
+  const chunks: Buffer[] = []
   let bytes = 0
   let truncated = false
   try {
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
-      const remaining = maxBytes - bytes
+      if (!value) continue
+      const remaining = stopAt - bytes
       if (value.byteLength > remaining) {
-        if (remaining > 0) text += decoder.decode(value.subarray(0, remaining), { stream: true })
+        if (remaining > 0) chunks.push(Buffer.from(value.subarray(0, remaining)))
         bytes += Math.max(remaining, 0)
         truncated = true
         break
       }
+      chunks.push(Buffer.from(value))
       bytes += value.byteLength
-      text += decoder.decode(value, { stream: true })
     }
-    text += decoder.decode()
   } finally {
-    if (truncated) {
-      await reader.cancel().catch(() => undefined)
-    }
+    if (truncated) await reader.cancel().catch(() => undefined)
     reader.releaseLock()
   }
-  return { text, truncated, bytes }
+  if (bytes >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+    return { text: SCRUB_BUDGET_PLACEHOLDER, truncated: true, bytes: SCRUB_WITHHOLD_THRESHOLD_BYTES }
+  }
+  const buf = chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks)
+  return { text: buf.toString('utf8'), truncated, bytes }
 }
+

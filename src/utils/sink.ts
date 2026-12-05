@@ -15,6 +15,7 @@ import {
   SCRUB_BUDGET_PLACEHOLDER,
   SCRUB_MID_PASS_CHECK_BYTES,
   TEXT_OUTPUT_MAX_BYTES,
+  enforceWithholdOnSize,
   type ScrubDeadlineCtx,
 } from './scrub-bounds.js'
 
@@ -2259,9 +2260,12 @@ function scrubCore(text: string, opts: SafeTextOptions, ctx: ScrubDeadlineCtx): 
 
 /** The one function every user-visible string passes through (B1 + redactSecrets). */
 export function safeText(text: string, opts: SafeTextOptions = {}): string {
+  // Choke point (W1): size / encode gate runs before any scrub pass.
+  const gated = enforceWithholdOnSize(String(text))
+  if (typeof gated === 'string') return gated
   // Load the wordlist before the production deadline clock starts.
   bip39Words()
-  return runScrubWithBounds(String(text), (s, ctx) => scrubCore(s, opts, ctx))
+  return runScrubWithBounds(gated.proceed, (s, ctx) => scrubCore(s, opts, ctx))
 }
 
 function utf8ByteLength(text: string): number {

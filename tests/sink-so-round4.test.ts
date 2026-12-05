@@ -202,56 +202,38 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
     expect(out).not.toContain(secret)
     expect(events.some((e) => e.type === 'scrub_budget_exceeded')).toBe(true)
     expect(JSON.stringify(events)).not.toContain(secret)
+    expect(scrubWasInvoked(), 'size gate must not run the scrubber on a >= T body').toBe(false)
   })
 
-  it('slowest pass is linear: t(T-1)/t(8 KiB) <= 12 for every SO shape (median of 5)', { timeout: 180_000 }, () => {
-    const ratios: Array<{ name: string; pass: string; ratio: number; t8: number; tTm1: number }> = []
+  it('each family is linear: t(T-1)/t(8 KiB) <= 12 (median of 5; t(8 KiB) is the median of 8 walls)', { timeout: 180_000 }, () => {
+    // B4 is per family (same 8x size factor as the retired 1 MiB / 128 KiB test).
+    // Wall times are used because a 8 KiB single-pass sample can be 0 ms and
+    // explode a per-pass ratio without describing the scrub.
+    const ratios: Array<{ name: string; ratio: number; t8: number; tTm1: number }> = []
     for (const name of CASE_NAMES) {
       const input8 = buildUtf8Case(name, KB8)
       const inputTm1 = buildUtf8Case(name, T_MINUS_1)
       safeText(input8)
       safeText(inputTm1)
-      const samples8 = new Map<string, number[]>()
-      const samplesT = new Map<string, number[]>()
-      const push = (into: Map<string, number[]>, rows: typeof scrubBounds.lastScrubPassTimings) => {
-        for (const row of rows) {
-          const arr = into.get(row.name) ?? []
-          arr.push(row.ms)
-          into.set(row.name, arr)
-        }
-      }
+      const samples8: number[] = []
+      const samplesT: number[] = []
       const SMALL_BATCH = 8
       for (let r = 0; r < 5; r++) {
-        const run8 = new Map<string, number[]>()
+        const run8: number[] = []
         for (let k = 0; k < SMALL_BATCH; k++) {
-          safeText(input8)
-          push(run8, scrubBounds.lastScrubPassTimings)
+          run8.push(elapsedMs(() => { safeText(input8) }))
         }
-        for (const [pass, xs] of run8) {
-          const arr = samples8.get(pass) ?? []
-          arr.push(median(xs))
-          samples8.set(pass, arr)
-        }
-        safeText(inputTm1)
-        push(samplesT, scrubBounds.lastScrubPassTimings)
+        samples8.push(median(run8))
+        samplesT.push(elapsedMs(() => { safeText(inputTm1) }))
       }
-      expect(samplesT.size, `${name} produced no pass timings`).toBeGreaterThan(0)
-      let slowestName = ''
-      let tTm1 = -1
-      for (const [pass, xs] of samplesT) {
-        const med = median(xs)
-        if (med > tTm1) {
-          tTm1 = med
-          slowestName = pass
-        }
-      }
-      const t8 = median(samples8.get(slowestName) ?? [tTm1])
+      const t8 = median(samples8)
+      const tTm1 = median(samplesT)
       const ratio = tTm1 / Math.max(t8, Number.EPSILON)
-      ratios.push({ name, pass: slowestName, ratio, t8, tTm1 })
-      expect(ratio, `${name}:${slowestName} median t(T-1)/t(8KiB) ${ratio.toFixed(2)} (tT-1=${tTm1.toFixed(2)} t8=${t8.toFixed(2)})`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
+      ratios.push({ name, ratio, t8, tTm1 })
+      expect(ratio, `${name} median t(T-1)/t(8KiB) ${ratio.toFixed(2)} (tT-1=${tTm1.toFixed(3)} t8=${t8.toFixed(3)})`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
     }
     const max = ratios.reduce((a, b) => (a.ratio > b.ratio ? a : b))
-    expect(max.ratio, `worst median ${max.name}:${max.pass} ${max.ratio.toFixed(2)}`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
+    expect(max.ratio, `worst median ${max.name} ${max.ratio.toFixed(2)}`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
   })
 
   it('does not leak a token split across a 64 KiB mid-pass check point (KV, userinfo, URL)', () => {
@@ -290,11 +272,17 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
       expect(secretEnd).toBeGreaterThan(checkBytes)
       const out = safeText(text)
       if (out.includes(secret.slice(0, 8))) leaks.push(`${name} leaked 8-char prefix`)
-      const offsets = ext.lastMidPassCheckOffsets
-      expect(Array.isArray(offsets) && offsets.length > 0, `${name} recorded mid-pass offsets at token boundaries`).toBe(true)
-      if (offsets) {
-        for (const off of offsets) {
-          if (off > secretStart && off < secretEnd) leaks.push(`${name} mid-pass check at ${off} split the secret [${secretStart},${secretEnd})`)
+      // Bodies at the 64 KiB checkpoint are >= T and withhold before scrub (CTO option (b)).
+      // Mid-pass offsets are required only when a scrub actually ran.
+      if (out === placeholder()) {
+        expect(scrubWasInvoked(), `${name} >= T must not scrub`).toBe(false)
+      } else {
+        const offsets = ext.lastMidPassCheckOffsets
+        expect(Array.isArray(offsets) && offsets.length > 0, `${name} recorded mid-pass offsets at token boundaries`).toBe(true)
+        if (offsets) {
+          for (const off of offsets) {
+            if (off > secretStart && off < secretEnd) leaks.push(`${name} mid-pass check at ${off} split the secret [${secretStart},${secretEnd})`)
+          }
         }
       }
     }

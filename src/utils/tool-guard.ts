@@ -3,7 +3,14 @@
  * structuredContent / _meta / non-text blocks; redact each text through safeText.
  */
 import { formatError, sanitizeUntrustedInline } from './format.js'
-import { REDACTION_GUARD_ERROR_TEXT, TEXT_OUTPUT_MAX_BYTES } from './scrub-bounds.js'
+import {
+  REDACTION_GUARD_ERROR_TEXT,
+  TEXT_OUTPUT_MAX_BYTES,
+  SCRUB_WITHHOLD_THRESHOLD_BYTES,
+  enforceWithholdOnSize,
+  jsonByteLengthCapped,
+} from './scrub-bounds.js'
+import * as bounds from './scrub-bounds.js'
 import { logErr, redactionGuardToolText, safeErrorText, safeText, ScrubBudgetExceededError, toolText } from './sink.js'
 
 export { REDACTION_GUARD_ERROR_TEXT, TEXT_OUTPUT_MAX_BYTES }
@@ -18,6 +25,8 @@ export const REQUEST_ERROR_WITHHELD = 'request error withheld'
 
 function withholdToolResult(reason: string): ToolResult {
   logErr(`[tool-guard:withhold:${reason}]`)
+  // logErr may scrub its short diagnostic line; that is not a scrub of the body.
+  bounds.setLastScrubInvoked(false)
   return {
     content: [redactionGuardToolText()],
     isError: true,
@@ -43,6 +52,11 @@ function readTextBlock(block: unknown): string {
 }
 
 export function redactToolResult(result: unknown): ToolResult {
+  const sized = jsonByteLengthCapped(result, SCRUB_WITHHOLD_THRESHOLD_BYTES)
+  if (sized === 'overflow') {
+    bounds.setLastScrubInvoked(false)
+    return withholdToolResult('scrub-budget')
+  }
   try {
     assertJsonSerializable(result)
   } catch {
@@ -53,6 +67,21 @@ export function redactToolResult(result: unknown): ToolResult {
   const contentIn = raw.content
   if (!Array.isArray(contentIn)) return withholdToolResult('content')
 
+  let incomingBytes = 0
+  for (const block of contentIn) {
+    if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text') {
+      try {
+        incomingBytes += Buffer.byteLength(readTextBlock(block), 'utf8')
+      } catch {
+        return withholdToolResult('text')
+      }
+    }
+  }
+  if (incomingBytes >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+    bounds.setLastScrubInvoked(false)
+    void enforceWithholdOnSize('x'.repeat(SCRUB_WITHHOLD_THRESHOLD_BYTES))
+    return withholdToolResult('scrub-budget')
+  }
   const textBlocks: Array<{ type: 'text'; text: string }> = []
   for (const block of contentIn) {
     if (!block || typeof block !== 'object') return withholdToolResult('block')

@@ -131,6 +131,14 @@ These boundaries matter more than the feature list:
   DNS resolved once with the
   socket pinned to the validated address, no automatic redirects, and
   response bodies capped at 2 MiB (1 MiB rendered).
+- Untrusted tool results, error bodies, logs, and stderr go through a
+  single redacting sink. If the UTF-8 size of the total serialized
+  response is 64 KiB or more, the body is withheld: the result is
+  `isError` with the redaction-guard placeholder, no raw or partial text,
+  and no scrub is attempted. A withhold after a payment keeps the payment
+  record and is not retried or re-signed. Smaller bodies are scrubbed
+  before they leave the process. See
+  [`docs/adr/0001-withhold-untrusted-bodies-at-64kib.md`](docs/adr/0001-withhold-untrusted-bodies-at-64kib.md).
 - `send_payment`, `send_token`, `swap_tokens`, `bridge_usdc`, `create_escrow`,
   `x402_pay`, and `x402_session_start` run inside a spend intent. Identical retries replay;
   `idempotencyKey` distinguishes equal payments; an unclear post-broadcast
@@ -178,6 +186,9 @@ v5.0.0 is a breaking security release. Before upgrading:
 - Pass `max_payment_eth` and `pay_to` to every `x402_pay` and
   `x402_session_start` call. Use `x402_quote` to read the terms first.
 - Stop relying on `set_spend_policy` to raise or clear limits.
+- Treat untrusted tool results of 64 KiB or more as withheld (`isError`
+  plus the redaction-guard placeholder). Do not retry that result if a
+  payment may have executed.
 - Move any `http` or private-network x402 endpoint to `https`, or allow it with
   `AGENTPAY_ALLOWED_PRIVATE_HOSTS` (production) or
   `AGENTPAY_ALLOW_PRIVATE_NETWORK=1` (development only).

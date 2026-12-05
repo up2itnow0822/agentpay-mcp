@@ -92,6 +92,181 @@ export let lastScrubCheckKind: ScrubCheckKind | undefined
 /** UTF-8 byte offsets of mid-pass checks (token boundaries only). */
 export let lastMidPassCheckOffsets: number[] = []
 
+/**
+ * Pinned withhold threshold T (64 KiB). Not configurable in 5.0.0: env must
+ * not raise or lower it. Measured in UTF-8 bytes before any scrub or decode.
+ */
+export const SCRUB_WITHHOLD_THRESHOLD_BYTES = 65_536
+
+/** Set when a scrub callback actually runs; false on the withhold-on-size / cap / encode paths. */
+export let lastScrubInvoked = false
+export function setLastScrubInvoked(value: boolean): void {
+  lastScrubInvoked = value
+}
+
+export type WithholdReason = 'size' | 'encode' | 'cap' | 'deadline'
+export let lastWithholdReason: WithholdReason | undefined
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const n = i + 1 < text.length ? text.charCodeAt(i + 1) : 0
+      if (n < 0xdc00 || n > 0xdfff) return true
+      i++
+      continue
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) return true
+  }
+  return false
+}
+
+function isValidUtf8Bytes(buf: Uint8Array): boolean {
+  try {
+    const text = Buffer.from(buf).toString('utf8')
+    return Buffer.from(text, 'utf8').equals(Buffer.from(buf))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Single choke point in front of every sink (W1).
+ * Returns the placeholder string when the input must be withheld (size >= T,
+ * lone surrogate, or invalid UTF-8). Otherwise returns `{ proceed, bytes }`.
+ * Never runs a scrub. T is read only from the pinned const (W4).
+ */
+export function enforceWithholdOnSize(
+  input: string | Uint8Array | Buffer
+): string | { proceed: string; bytes: number } {
+  lastScrubInvoked = false
+  lastWithholdReason = undefined
+  if (typeof input !== 'string') {
+    const buf = Buffer.isBuffer(input) ? input : Buffer.from(input)
+    // Size before decode: bodies of T or more are withheld immediately (B1 10 ms).
+    if (buf.length >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+      lastWithholdReason = 'size'
+      emitScrubBudgetExceeded()
+      return SCRUB_BUDGET_PLACEHOLDER
+    }
+    if (!isValidUtf8Bytes(buf)) {
+      lastWithholdReason = 'encode'
+      emitScrubBudgetExceeded()
+      return SCRUB_BUDGET_PLACEHOLDER
+    }
+    const text = buf.toString('utf8')
+    if (hasLoneSurrogate(text)) {
+      lastWithholdReason = 'encode'
+      emitScrubBudgetExceeded()
+      return SCRUB_BUDGET_PLACEHOLDER
+    }
+    return { proceed: text, bytes: buf.length }
+  }
+  // JS string length is a lower bound on UTF-8 byte length, so length >= T
+  // implies bytes >= T. Withhold without a scan or decode (measure before
+  // scrub/regex/decode; B1 10 ms).
+  if (input.length >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+    lastWithholdReason = 'size'
+    emitScrubBudgetExceeded()
+    return SCRUB_BUDGET_PLACEHOLDER
+  }
+  if (hasLoneSurrogate(input)) {
+    lastWithholdReason = 'encode'
+    emitScrubBudgetExceeded()
+    return SCRUB_BUDGET_PLACEHOLDER
+  }
+  const bytes = Buffer.byteLength(input, 'utf8')
+  if (bytes >= SCRUB_WITHHOLD_THRESHOLD_BYTES) {
+    lastWithholdReason = 'size'
+    emitScrubBudgetExceeded()
+    return SCRUB_BUDGET_PLACEHOLDER
+  }
+  return { proceed: input, bytes }
+}
+
+/** Capped JSON size: returns 'overflow' without allocating a >= limit serialization (W2). */
+export function jsonByteLengthCapped(value: unknown, limit: number): number | 'overflow' {
+  let bytes = 0
+  const add = (s: string): boolean => {
+    bytes += Buffer.byteLength(s, 'utf8')
+    return bytes <= limit
+  }
+  const seen = new WeakSet<object>()
+  const walk = (v: unknown): boolean => {
+    if (v === null) return add('null')
+    const typ = typeof v
+    if (typ === 'number') return Number.isFinite(v as number) ? add(JSON.stringify(v)) : add('null')
+    if (typ === 'boolean') return add(v ? 'true' : 'false')
+    if (typ === 'string') return add(JSON.stringify(v))
+    if (typ === 'bigint') return false
+    if (typ !== 'object') return add('null')
+    const obj = v as object
+    if (seen.has(obj)) return false
+    seen.add(obj)
+    if (typeof (obj as { toJSON?: unknown }).toJSON === 'function') {
+      return walk((obj as { toJSON: () => unknown }).toJSON())
+    }
+    if (Array.isArray(obj)) {
+      if (!add('[')) return false
+      for (let i = 0; i < obj.length; i++) {
+        if (i > 0 && !add(',')) return false
+        const item = obj[i]
+        if (!walk(item === undefined || typeof item === 'function' ? null : item)) return false
+      }
+      return add(']')
+    }
+    if (!add('{')) return false
+    let first = true
+    for (const key of Object.keys(obj as Record<string, unknown>)) {
+      const val = (obj as Record<string, unknown>)[key]
+      if (val === undefined || typeof val === 'function') continue
+      if (!first && !add(',')) return false
+      first = false
+      if (!add(JSON.stringify(key)) || !add(':') || !walk(val)) return false
+    }
+    return add('}')
+  }
+  try {
+    if (!walk(value)) return 'overflow'
+    return bytes
+  } catch {
+    return 'overflow'
+  }
+}
+
+/**
+ * Read an untrusted byte stream, stop at T+1, and withhold (exact placeholder,
+ * no prefix) if the UTF-8 size reaches T (W2).
+ */
+export async function readUntrustedStream(stream: ReadableStream<Uint8Array>): Promise<string> {
+  lastScrubInvoked = false
+  const reader = stream.getReader()
+  const chunks: Buffer[] = []
+  let bytes = 0
+  const stopAt = SCRUB_WITHHOLD_THRESHOLD_BYTES + 1
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      const remaining = stopAt - bytes
+      if (value.byteLength >= remaining) {
+        lastWithholdReason = 'size'
+        emitScrubBudgetExceeded()
+        await reader.cancel().catch(() => undefined)
+        return SCRUB_BUDGET_PLACEHOLDER
+      }
+      chunks.push(Buffer.from(value))
+      bytes += value.byteLength
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const buf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
+  const gated = enforceWithholdOnSize(buf)
+  return typeof gated === 'string' ? gated : gated.proceed
+}
+
 export type ScrubDeadlineCtx = {
   check: () => void
   checkMidPass: (inputOffset: number) => void

@@ -12,7 +12,8 @@ import {
   TEXT_OUTPUT_MAX_BYTES,
 } from '../src/utils/tool-guard.js'
 import { formatUntrustedBody } from '../src/utils/format.js'
-import { PRE_SCRUB_CAP_BYTES, PRE_SCRUB_CUT_MARKER, _setScrubNowForTests } from '../src/utils/scrub-bounds.js'
+import { PRE_SCRUB_CAP_BYTES,
+  SCRUB_WITHHOLD_THRESHOLD_BYTES, PRE_SCRUB_CUT_MARKER, _setScrubNowForTests } from '../src/utils/scrub-bounds.js'
 import {
   _resetStdioConsoleSinkForTests,
   _resetStdioProtocolModeForTests,
@@ -314,7 +315,10 @@ describe('corpus cap_straddle', () => {
         out = formatUntrustedBody(input, (row.fn_args?.maxLen as number) ?? 64 * 1024)
       else throw new Error(`unknown fn ${row.fn}`)
       assertNoPartialNeedle(out, token, minPartial)
-      if (Buffer.byteLength(input, 'utf8') > PRE_SCRUB_CAP_BYTES) {
+      const n = Buffer.byteLength(input, 'utf8')
+      // T sits beneath the 1 MiB cap: bodies of 64 KiB or more are withheld
+      // and never reach the tail-drop marker path.
+      if (n >= SCRUB_WITHHOLD_THRESHOLD_BYTES || n > PRE_SCRUB_CAP_BYTES) {
         expect(out).toBe(REDACTION_GUARD_ERROR_TEXT)
       } else {
         expect(out).toContain(PRE_SCRUB_CUT_MARKER)

@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import type { Address, Hash } from 'viem';
 import { formatEther, formatUnits } from 'viem';
 import { z } from 'zod';
-import { PRE_SCRUB_CUT_MARKER } from './scrub-bounds.js';
+import { PRE_SCRUB_CUT_MARKER, enforceWithholdOnSize, SCRUB_BUDGET_PLACEHOLDER } from './scrub-bounds.js';
 import { REDACTION_GUARD_ERROR_TEXT } from './tool-guard.js';
 import { safeErrorText, safeText, ScrubBudgetExceededError, toolText } from './sink.js';
 export { redactSecrets } from './sink.js';
@@ -570,10 +570,12 @@ export function describeFinalUrl(
  *      guarantee.
  */
 export function formatUntrustedBody(body: string, maxLen: number): string {
+  const gated = enforceWithholdOnSize(body)
+  if (typeof gated === 'string') return gated === SCRUB_BUDGET_PLACEHOLDER ? REDACTION_GUARD_ERROR_TEXT : gated
   const nonce = markerNonce();
   let redacted: string
   try {
-    redacted = safeText(body)
+    redacted = safeText(gated.proceed)
   } catch (e) {
     if (e instanceof ScrubBudgetExceededError) return REDACTION_GUARD_ERROR_TEXT
     else throw e

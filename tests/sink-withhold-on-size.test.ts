@@ -36,13 +36,14 @@ describe('W4: T is a pinned 64 KiB const and is not overridable', () => {
 
   it('ignores env attempts to raise or lower T', () => {
     process.env.AGENTPAY_SCRUB_WITHHOLD_THRESHOLD_BYTES = String(T * 4)
-    process.env.AGENTPAY_SCRUB_CAP_BYTES = String(1024)
+    // The 1 MiB cap may still be lowered; it must not change T itself.
     const inputT = 'a'.repeat(T)
     const out = safeText(inputT)
     expect(out).toBe(PLACEHOLDER)
     expect(scrubWasInvoked()).toBe(false)
     const under = safeText('b'.repeat(T - 1))
     expect(under).not.toBe(PLACEHOLDER)
+    expect(scrubWasInvoked()).toBe(true)
   })
 
   it('keeps the 1 MiB pre-scrub cap (1 MiB+1 still placeholders, env cannot raise it)', () => {
