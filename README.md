@@ -196,6 +196,7 @@ v5.0.0 is a breaking security release. Before upgrading:
   `AGENT_WALLET_CODE_HASH` **or** (`AGENT_WALLET_FACTORY`, `AGENT_WALLET_TOKEN_CONTRACT`,
   `AGENT_WALLET_TOKEN_ID`). Placeholders in `.env.example`.
   Optional `AGENTPAY_RECEIPT_TIMEOUT_MS` caps receipt polling for sends (default 120s).
+- Known: nested ws <8.23.0 via viem 2.57.4 (GHSA-37g9, client-side DoS on WebSocket transport). npm overrides don't propagate to consumers; until the next release, add `"overrides": {"ws": "^8.23.0"}` in your own app.
 
 [`docs/security-remediation-2026-10.md`](docs/security-remediation-2026-10.md)
 maps every finding to its fix and test.
