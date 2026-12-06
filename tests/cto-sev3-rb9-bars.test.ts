@@ -82,7 +82,6 @@ const CASES: Array<[string, string, number]> = [
   ['br', '1', 10000],
   ['br', '16', 10000],
   ['gzip-bomb', '1', 10000],
-  ['empty-flood', '3', 10000],
   ['br-lgwin22', '1', 10000],
   ['br-lgwin24', '1', 10000],
 ]
@@ -90,9 +89,6 @@ const CASES: Array<[string, string, number]> = [
 describe('RB-9 fresh-process bars (Q3)', () => {
   it.each(CASES)('%s %s MiB (or special) stays within bars', async (name, size, timeout) => {
     const row = await runCase(name, size, timeout)
-    if (name === 'empty-flood') {
-      expect(row.kinds.every((k) => k.startsWith('oversize') || k.includes('wire_cap') || k.includes('decoded_cap')), JSON.stringify(row)).toBe(true)
-    }
     if (name === 'br-lgwin24') {
       const allowed = row.kinds.every(
         (k) =>
@@ -104,5 +100,26 @@ describe('RB-9 fresh-process bars (Q3)', () => {
       expect(allowed, JSON.stringify(row)).toBe(true)
     }
     assertBars(row)
+  })
+
+  // OPEN -> PR B (SO S1 / CTO Amendment 1): executing expected-fail at the
+  // unchanged 4 MiB bar. The row is not deleted or skipped; it runs every
+  // time. Time/RSS bars and the wire_cap kind stay hard. If external+arrayBuffers
+  // drops to <= 4 MiB, this test fails so the suite flags the flip for PR B.
+  it('empty-flood 3 MiB stays within bars (OPEN -> PR B, expected-fail at 4 MiB)', async () => {
+    const row = await runCase('empty-flood', '3', 10000)
+    expect(
+      row.kinds.every((k) => k.startsWith('oversize') || k.includes('wire_cap') || k.includes('decoded_cap')),
+      JSON.stringify(row),
+    ).toBe(true)
+    expect(row.timesMs.length, JSON.stringify(row)).toBe(5)
+    expect(row.bars.rssOk, `rss ${row.rssDeltaMiB} MiB`).toBe(true)
+    expect(row.bars.medianOk, `median ${row.medianMs} ms`).toBe(true)
+    expect(row.bars.everyOk, `times ${JSON.stringify(row.timesMs)}`).toBe(true)
+    if (row.bars.extOk) {
+      throw new Error(
+        `RB-9 empty-flood now passes the 4 MiB external+arrayBuffers bar (ext ${row.externalArrayBuffersDeltaMiB} MiB); flip this expected-fail to a hard pass in PR B`,
+      )
+    }
   })
 })

@@ -76,6 +76,12 @@ RB-9 / Q3 bars at 982d199 (fresh process, production transport):
   external+arrayBuffers was 4.938 MiB (runs 4.375..4.938), which is
   RED against the 4 MiB bar. The bar was not raised. See J3.txt.
 
+  OPEN -> PR B: RB-9 empty-flood stays in this suite as an executing
+  expected-fail at the unchanged 4 MiB external+arrayBuffers bar (not
+  deleted, not skipped). It runs every time; if it starts passing, the
+  suite flags it. PR A does not claim ADR RB-9 conformance. See
+  tests/cto-sev3-rb9-bars.test.ts.
+
 Official vitest at 982d199:
   tests/cto-sev3-r3-redfirst.test.ts  4 failed | 4 passed (8)
   tests/cto-sev3-rb9-bars.test.ts     1 failed | 11 passed (12)
