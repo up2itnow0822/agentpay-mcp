@@ -198,13 +198,45 @@ export function jsonByteLengthCapped(value: unknown, limit: number): number | 'o
     bytes += Buffer.byteLength(s, 'utf8')
     return bytes < cap
   }
+  // JSON.stringify(s) is at least s.length+2 bytes and at most 6*s.length+2
+  // (\u00XX). Reject on the lower bound without allocating; stringify only
+  // when the worst-case encoding still fits in the remaining cap.
+  const addJsonString = (s: string): boolean => {
+    const remaining = cap - bytes
+    // Lower bound: never stringify (or walk) a string that already cannot fit.
+    if (s.length + 2 >= remaining) return false
+    // Worst-case JSON encoding is 6 bytes per code unit (\u00XX) plus quotes.
+    if (s.length * 6 + 2 < remaining) return add(JSON.stringify(s))
+    // Mid range: count escaped UTF-8 size without allocating the encoded form.
+    let n = 2
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i)
+      let inc: number
+      if (c === 0x22 || c === 0x5c) inc = 2
+      else if (c < 0x20) inc = 6
+      else if (c <= 0x7f) inc = 1
+      else if (c <= 0x7ff) inc = 2
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        const lo = s.charCodeAt(i + 1)
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          inc = 4
+          i++
+        } else inc = 6
+      } else if (c >= 0xd800 && c <= 0xdfff) inc = 6
+      else inc = 3
+      n += inc
+      if (n >= remaining) return false
+    }
+    bytes += n
+    return bytes < cap
+  }
   const seen = new WeakSet<object>()
   const walk = (v: unknown): boolean => {
     if (v === null) return add('null')
     const typ = typeof v
     if (typ === 'number') return Number.isFinite(v as number) ? add(JSON.stringify(v)) : add('null')
     if (typ === 'boolean') return add(v ? 'true' : 'false')
-    if (typ === 'string') return add(JSON.stringify(v))
+    if (typ === 'string') return addJsonString(v as string)
     if (typ === 'bigint') return false
     if (typ !== 'object') return add('null')
     const obj = v as object
@@ -229,7 +261,7 @@ export function jsonByteLengthCapped(value: unknown, limit: number): number | 'o
       if (val === undefined || typeof val === 'function') continue
       if (!first && !add(',')) return false
       first = false
-      if (!add(JSON.stringify(key)) || !add(':') || !walk(val)) return false
+      if (!addJsonString(key) || !add(':') || !walk(val)) return false
     }
     return add('}')
   }

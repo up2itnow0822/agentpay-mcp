@@ -218,6 +218,14 @@ export function createSafeTransport(options: SafeTransportOptions = {}): Outboun
 const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304])
 
 /**
+ * Set on a Response whose status is a HTTP null-body code (204/304/…) when
+ * the peer still sent a body that must be withheld. `readLimitedText` honours
+ * it because a WHATWG Response cannot carry a 204 body.
+ */
+export const LIMITED_TEXT_WITHHELD = Symbol('agentpay.limitedTextWithheld')
+
+
+/**
  * Headers a caller may never set. Authority (`host`) is derived only from the
  * validated URL: a caller Host would re-route the request at a shared ingress
  * (with the session's bearer headers) and, in Node, also steer TLS SNI.
@@ -392,24 +400,51 @@ export const nodeHttpConnector: OutboundConnector = (url, init, pinned, limits) 
       }
       const capped = capStream(stream, limits.maxResponseBytes)
       const nullBody = NULL_BODY_STATUSES.has(status) || init.method?.toUpperCase() === 'HEAD'
-      if (nullBody) capped.destroy()
+      const safeStatus = status >= 200 && status <= 599 ? status : 502
+      const finish = (response: Response) => {
+        Object.defineProperty(response, 'url', { value: url.href })
+        resolve(response)
+      }
+      if (nullBody) {
+        // A peer can still send a body on 204/304/HEAD. Peek it through the
+        // same withhold reader so an oversized or invalid-UTF-8 payload is
+        // flagged; do not attach the body to a 204 Response (WHATWG forbids it).
+        void (async () => {
+          try {
+            const tmp = new Response(Readable.toWeb(capped) as unknown as ReadableStream<Uint8Array>, {
+              status: 200,
+              headers: responseHeaders,
+            })
+            const limited = await readLimitedText(tmp)
+            const response = new Response(null, {
+              status: safeStatus,
+              statusText: res.statusMessage ?? '',
+              headers: responseHeaders,
+            })
+            if (limited.withheld) {
+              Object.defineProperty(response, LIMITED_TEXT_WITHHELD, { value: true })
+            }
+            finish(response)
+          } catch (error) {
+            capped.destroy()
+            reject(error)
+          }
+        })()
+        return
+      }
       let response: Response
       try {
-        response = new Response(
-          nullBody ? null : (Readable.toWeb(capped) as unknown as ReadableStream<Uint8Array>),
-          {
-            status: status >= 200 && status <= 599 ? status : 502,
-            statusText: res.statusMessage ?? '',
-            headers: responseHeaders,
-          }
-        )
+        response = new Response(Readable.toWeb(capped) as unknown as ReadableStream<Uint8Array>, {
+          status: safeStatus,
+          statusText: res.statusMessage ?? '',
+          headers: responseHeaders,
+        })
       } catch (error) {
         capped.destroy()
         reject(error)
         return
       }
-      Object.defineProperty(response, 'url', { value: url.href })
-      resolve(response)
+      finish(response)
     })
     request.on('error', reject)
     if (body !== undefined) request.write(body)
@@ -438,6 +473,10 @@ export async function readLimitedText(
   response: Response,
   maxBytes: number = MAX_DISPLAY_BODY_BYTES
 ): Promise<LimitedText> {
+  if (LIMITED_TEXT_WITHHELD in response && (response as unknown as Record<symbol, unknown>)[LIMITED_TEXT_WITHHELD]) {
+    const T = getWithholdThresholdBytes()
+    return { text: SCRUB_BUDGET_PLACEHOLDER, truncated: true, bytes: T, withheld: true }
+  }
   if (!response.body) return { text: '', truncated: false, bytes: 0 }
   // W2: never read past T+1. Crossing T withholds the exact placeholder.
   // A tighter caller cap below T still truncates as before.
@@ -453,9 +492,14 @@ export async function readLimitedText(
       if (done) break
       if (!value) continue
       const remaining = stopAt - bytes
-      if (value.byteLength > remaining) {
-        if (remaining > 0) chunks.push(Buffer.from(value.subarray(0, remaining)))
-        bytes += Math.max(remaining, 0)
+      // Stop as soon as this chunk meets T or the T+1 stop. A chunk whose
+      // length equals remaining (or equals T when remaining is T+1) must not
+      // trigger another read — a stalled stream after exactly 64 KiB would
+      // otherwise wait until EOF or a timeout.
+      if (value.byteLength > remaining || bytes + value.byteLength >= T) {
+        const take = Math.min(value.byteLength, Math.max(remaining, 0))
+        if (take > 0) chunks.push(Buffer.from(value.subarray(0, take)))
+        bytes += take
         truncated = true
         break
       }

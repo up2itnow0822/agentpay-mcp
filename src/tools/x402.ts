@@ -774,13 +774,23 @@ export async function handleX402Quote(
     const quoteLimited = await readLimitedText(response, 64 * 1024);
     const responseText = quoteLimited.text;
 
+    const quoteIntro =
+      `ℹ️ **No x402 Payment Required**\n\n` +
+      `  URL:    ${sanitizeUntrustedUrl(input.url)}\n` +
+      `  Status: ${formatHttpStatus(response.status)}\n\n`;
+
+    // W1/F1: a withheld body (size or invalid UTF-8) is isError + the exact
+    // placeholder on every status, including non-402. Do not drop the flag.
+    if (quoteLimited.withheld) {
+      const built = appendUntrustedBody(quoteIntro, responseText, 4000, { withheld: true });
+      return { content: [textContent(built.text)], isError: true };
+    }
+
     if (response.status !== 402) {
       return {
         content: [
           textContent(
-            `ℹ️ **No x402 Payment Required**\n\n` +
-              `  URL:    ${sanitizeUntrustedUrl(input.url)}\n` +
-              `  Status: ${formatHttpStatus(response.status)}\n\n` +
+            quoteIntro +
               `The endpoint did not answer with HTTP 402, so there are no terms to approve.`
           ),
         ],
