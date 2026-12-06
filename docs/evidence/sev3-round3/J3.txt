@@ -1,0 +1,41 @@
+J3 write-up for the Security Officer
+Round-3 red-first at 982d199cc6eebd067f60ad3fae09ffec291f00c8
+(America/Chicago). No downgrade. Official rows kept in
+tests/cto-sev3-r3-redfirst.test.ts and tests/cto-sev3-rb9-bars.test.ts.
+
+A. Findings that could not be shown red at 982d199
+(control already present; "not reachable today" is not a downgrade)
+
+1. E7-1 unpaid — 103 then a truncated framed 200 (CL=20, body "short")
+   was already a typed error, never ok, through the production
+   connector and a raw net server. Codex r2 item 4 noted the official
+   row was missing from the PR tree; the behavior itself already
+   conforms. The new official row is committed and is GREEN at 982d199.
+
+2. E7-1 paid — the same shape already locked host and payee via
+   handleX402Pay (402 hop then the truncated framed 200). Official row
+   committed, GREEN at 982d199.
+
+3. E7-2 paid — 103 then 101 already locked host and payee via
+   handleX402Pay. Official row committed, GREEN at 982d199. Unpaid E7-2
+   already existed in tests/cto-sev3-bounds.test.ts and was not edited.
+
+4. C-14 control — a 63 KiB framed valid 402 challenge already parsed
+   and paid. Recorded as GREEN in the combined unframed/C-14 test
+   (framed half) and in the paid C-14 row. The unframed close-delimited
+   402 half of that test was RED (see PROOF.txt item 2).
+
+B. RB-9 bar that is red and is outside J1 items 1-3 to fix
+
+5. empty-flood (3 MiB empty gzip members). The transport correctly
+   returns transport_error/wire_cap. Time and RSS bars pass. Peak
+   external+arrayBuffers in the client process (fresh process, server
+   isolated, --expose-gc, 2 ms sampling, baseline after warmup) is
+   4.9-5.0 MiB, above the 4 MiB bar. Chunked 64 KiB server writes did
+   not bring it under the bar. Fixing this would be a src/ transport
+   buffer-release change, which J1 forbids in this round (fixes for
+   Codex r2 items 1-4 only; item 4 is the in-repo PROOF and bars, not
+   a new memory-cap implementation). The 4 MiB bar is not raised. The
+   official test keeps the assertion, so this row stays red at 982d199
+   and will stay red after the item 1-3 src fixes unless the SO/CTO
+   directs a follow-up. Reported here; no silent waive.

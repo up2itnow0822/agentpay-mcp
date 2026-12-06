@@ -1,0 +1,10 @@
+1a984c25754c5cf483dac03fe1265a64fa08e22a485c4fc8ede7d63d94fdd61f  tests/cto-sev3-r3-redfirst.test.ts
+6fa7ab72de946a50278802f4ccfdc1b86ac0b85ec9cdd3639963a0398683272e  tests/cto-sev3-rb9-bars.test.ts
+54d90b5bc977219c9819db65189f3e389dfb6e52ef879551ca94b04cf7bdae91  tests/helpers/rb9-case.mjs
+56de1b13df34bdd2910ca083c27edc70efa605f557f203642bce51cb0953f628  tests/helpers/rb9-server.mjs
+9583a2578f09946c59b79856e44ce85a35d81e94517b0d90a9cb4513a79b6dc4  docs/evidence/sev3-round3/PROOF.txt
+33dda2621eef71a2514b1fd5c221afacf1c8f54e2070f9f9e695ab9070fb6b68  docs/evidence/sev3-round3/J3.txt
+e17361851468a4c035c29bbfadb2b666a23da17b5667fc89d78bd5a8065e5cc6  docs/evidence/sev3-round3/cto-sev3-r3-redfirst-982d199.vitest.txt
+b9ac422cca4e9263798b8dccf58a5657b4a819fddf671aab5bd8a7dfa9415119  docs/evidence/sev3-round3/cto-sev3-rb9-bars-982d199.vitest.txt
+3c5e8456d69b02478d5760fb2d2070230ed71281e56a7167ce5728d55edbb788  docs/evidence/sev3-round3/rb9-982d199.jsonl
+44504d53f6442f7412b69dc604f9f6f2796324647801b65a8816aa2f94065def  docs/adr/ADR-agentpay-mcp-response-bounds.md
