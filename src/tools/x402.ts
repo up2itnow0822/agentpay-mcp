@@ -817,14 +817,11 @@ export async function handleX402Quote(
     }
 
     if (response.status !== 402) {
-      return {
-        content: [
-          textContent(
-            quoteIntro +
-              `The endpoint did not answer with HTTP 402, so there are no terms to approve.`
-          ),
-        ],
-      };
+      const intro =
+        quoteIntro +
+        `The endpoint did not answer with HTTP 402, so there are no terms to approve.\n\n📄 **Response Body**\n`;
+      const built = appendUntrustedOutcome(intro, quoteOutcome, 4000, { paid: false });
+      return { content: [textContent(built.text)], ...(built.isError ? { isError: true } : {}) };
     }
 
     const requirements =

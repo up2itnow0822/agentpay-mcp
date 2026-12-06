@@ -277,7 +277,8 @@ describe('F1: over-cap decided at T, no further blocking read (quote / pay unpai
 })
 
 describe('F2: x402_quote carries withheld on every status branch', () => {
-  const statuses = [200, 204, 302, 404, 500] as const
+  // 204/205/304/HEAD are bodyless (ADR D3.1 / RB-6): not a withhold path.
+  const statuses = [200, 302, 404, 500] as const
   const shapes = [
     ['oversized 70000', 70000, () => completeBody(70000, filledBody(70000))],
     ['exact-64KiB', T, () => completeBody(T, filledBody(T))],
@@ -305,6 +306,17 @@ describe('F2: x402_quote carries withheld on every status branch', () => {
       expect(textOf(guarded)).not.toContain(SECRET_SHAPED)
     },
   )
+
+  it('status 204 is bodyless: not isError, no placeholder, no canary', async () => {
+    setConnector(() => responseAt(completeBody(70000, filledBody(70000)).body, 204))
+    const value = await handleX402Quote({ url: 'https://api.example.com/premium', method: 'GET', timeout_ms: 3000 })
+    const text = textOf(value)
+    expect(value.isError, text.slice(0, 240)).toBeFalsy()
+    expect(text).not.toContain(PH)
+    expect(text).toMatch(/no response body/i)
+    expect(text).not.toContain(CANARY)
+    expect(text).not.toContain(SECRET_SHAPED)
+  })
 })
 
 describe('F3: capped walker rejects once running length passes the cap, before allocating past it', () => {
