@@ -775,64 +775,6 @@ function maskSensitiveLines(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
   return parts.join('\n')
 }
 
-
-function maskSingleQuotedSensitivePairsLinear(
-  text: string,
-  ctx?: Pick<ScrubDeadlineCtx, 'runPass' | 'checkMidPass'>
-): string {
-  const tick = (bytes: number): void => {
-    ctx?.checkMidPass?.(bytes)
-  }
-  const parts: string[] = []
-  let copyAt = 0
-  let i = 0
-  let bytes = 0
-  const len = text.length
-  while (i < len) {
-    if (text[i] !== "'") {
-      i++
-      continue
-    }
-    let k = i + 1
-    while (k < len && text[k] !== "'" && text[k] !== '\n' && text[k] !== '\r') k++
-    if (k >= len || text[k] !== "'") {
-      i++
-      continue
-    }
-    const rawKey = text.slice(i + 1, k)
-    let j = skipWs(text, k + 1)
-    if (text[j] !== ':' && text[j] !== '=') {
-      i = k + 1
-      continue
-    }
-    j = skipWs(text, j + 1)
-    if (text[j] !== "'") {
-      i = k + 1
-      continue
-    }
-    let v = j + 1
-    while (v < len && text[v] !== "'" && text[v] !== '\n' && text[v] !== '\r') v++
-    if (v >= len || text[v] !== "'") {
-      i = k + 1
-      continue
-    }
-    const rawVal = text.slice(j + 1, v)
-    if (shouldMaskSensitiveKeyValue(rawKey, rawVal)) {
-      if (i > copyAt) parts.push(text.slice(copyAt, i))
-      parts.push(`'${rawKey}': '[redacted]'`)
-      bytes += utf8LenRange(text, copyAt, v + 1)
-      tick(bytes)
-      copyAt = v + 1
-      i = v + 1
-      continue
-    }
-    i = v + 1
-  }
-  if (copyAt === 0) return text
-  parts.push(text.slice(copyAt))
-  return parts.join('')
-}
-
 export function maskSensitiveTextFields(
   text: string,
   ctx?: Pick<ScrubDeadlineCtx, 'runPass' | 'checkMidPass'>
@@ -840,7 +782,6 @@ export function maskSensitiveTextFields(
   if (!text) return text
   const run = ctx?.runPass ?? ((_n: string, work: () => string) => work())
   let out = run('maskJsonAndKvFieldsLinear', () => maskJsonAndKvFieldsLinear(text, ctx))
-  out = run('maskSingleQuotedSensitivePairsLinear', () => maskSingleQuotedSensitivePairsLinear(out, ctx))
   out = run('maskSensitiveLines', () => maskSensitiveLines(out, ctx))
   return out
 }
