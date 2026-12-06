@@ -15,6 +15,13 @@ import {
   safeText,
   toolText,
 } from '../src/utils/sink.js'
+import {
+  measureR7Bounded,
+  R7_MEDIAN_BAR_MS,
+  R7_PER_RUN_CAP_MS,
+  R7_SAME_RUN_RATIO_CAP,
+  R7_TIMED_RUN_COUNT,
+} from './r7-bounded-timing.js'
 
 const FAKE_KEY = '0x' + '1f'.repeat(32)
 const FAKE_RPC = 'https://base-mainnet.example-rpc.test/v2/FAKEfakeFAKE0123456789abcd'
@@ -406,9 +413,35 @@ describe('R7: idempotent, total, bounded', () => {
     const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31)
     const parts = ['a ', 'https://x.test/', 'ab'.repeat(32), ' URL: ', 'Bearer ', 'abandon ', '\n', FAKE_KEY]
     const big = Array.from({ length: 60000 }, () => parts[Math.floor(rnd() * parts.length)]).join('')
-    const t = Date.now()
-    const out = redactSecrets(big, ENV)
-    expect(Date.now() - t).toBeLessThan(500)
+    const measured = measureR7Bounded((s) => redactSecrets(s, ENV), big)
+    const leakNeedles = [FAKE_KEY, FAKE_KEY.slice(2), 'fake-api-key-value-123', 'fake-auth-0987654', 'FAKEfakeFAKE0123456789abcd']
+    for (const needle of leakNeedles) {
+      expect(measured.warmupOut, `warmup leak: ${needle}`).not.toContain(needle)
+    }
+    expect(redactSecrets(measured.warmupOut, ENV)).toBe(measured.warmupOut)
+    expect(
+      measured.timedMs.length,
+      `fewer than ${R7_TIMED_RUN_COUNT} timed runs completed: ${measured.rawLogLine}`,
+    ).toBe(R7_TIMED_RUN_COUNT)
+    for (let i = 0; i < measured.timedMs.length; i++) {
+      const ms = measured.timedMs[i]!
+      expect(ms, `timed run ${i + 1} ${ms} ms exceeds ${R7_PER_RUN_CAP_MS} ms cap (${measured.rawLogLine})`).toBeLessThanOrEqual(
+        R7_PER_RUN_CAP_MS,
+      )
+      const runOut = measured.timedOut[i]!
+      for (const needle of leakNeedles) {
+        expect(runOut, `timed run ${i + 1} leak: ${needle}`).not.toContain(needle)
+      }
+    }
+    expect(
+      measured.medianTimedMs,
+      `median ${measured.medianTimedMs} ms of 5 timed runs (${measured.rawLogLine})`,
+    ).toBeLessThan(R7_MEDIAN_BAR_MS)
+    expect(
+      measured.sameRunRatio,
+      `same-run ratio ${measured.sameRunRatio.toFixed(2)} (median redact / median linear baseline) (${measured.rawLogLine})`,
+    ).toBeLessThanOrEqual(R7_SAME_RUN_RATIO_CAP)
+    const out = measured.timedOut[0]!
     expect(redactSecrets(out, ENV)).toBe(out)
     for (let i = 0; i < 200; i++) {
       const s = Array.from({ length: 20 }, () => parts[Math.floor(rnd() * parts.length)]).join('')
