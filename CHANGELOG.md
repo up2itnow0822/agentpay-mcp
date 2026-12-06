@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   placeholder. A withhold is non-retryable and does not re-sign; the
   payment record is kept. Bodies smaller than 64 KiB are still scrubbed by the single
   redacting output sink. See `docs/adr/0001-withhold-untrusted-bodies-at-64kib.md`.
+- After a payment, a content-encoding failure, stall, or transport error
+  locks the host and payee instead of withholding (W3 split in
+  `docs/adr/ADR-agentpay-mcp-response-bounds.md`). Invalid UTF-8 and lone
+  surrogates still withhold and settle, with a neutral sentence; the
+  "64 KiB or larger" sentence is used only for paid oversize.
+
 
 ### Security
 - **SEC-20261105-02:** Single redacting output sink (`src/utils/sink.ts`). MCP tool
@@ -36,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Proved by `tests/output-sink.test.ts`, `tests/redact.test.ts`, `tests/tool-guard.test.ts`,
   `tests/stdio-protocol-mode.test.ts`, and the withhold-on-size rows in
   `tests/sink-so-round4.test.ts`.
+- The R7 1 MiB bound is measured as the median of 5 timed runs after two
+  warm-ups, against a 500 ms median bar and a 750 ms per-run cap, with a
+  same-run ratio cap of 50 (D1-d). This is a one-time measurement-design
+  change and is **not a precedent** for loosening or re-measuring other
+  timing bars (M10).
 - Temporary npm override pins `ws` to `8.23.1` (GHSA-37g9-w4hg-h9qr) while
   `viem` stays exactly `2.57.4`. The real fix is: `agentwallet-sdk` ships
   `viem >= 2.58.10`, then agentpay-mcp bumps `agentwallet-sdk` and drops this
