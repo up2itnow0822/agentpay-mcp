@@ -2,6 +2,7 @@
  * CTO withhold-on-size (decision 2f66d478, B1–B6 + W1–W7).
  * Red-first against f5c0a38f: these rows must fail until the size gate lands.
  */
+import { readBodyOutcome, readLimitedText } from '../src/utils/safe-fetch.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -179,11 +180,8 @@ describe('W2: T applies to the aggregate serialized response; stringify is cappe
     expect(measured).toBe('overflow')
   })
 
-  it('readUntrustedStream stops at T+1 and withholds (no T+1 prefix returned)', async () => {
-    const ext = scrubBounds as {
-      readUntrustedStream?: (stream: ReadableStream<Uint8Array>) => Promise<string>
-    }
-    expect(typeof ext.readUntrustedStream).toBe('function')
+  it('the body-bounds choke point stops at T+1 and withholds (no T+1 prefix returned)', async () => {
+    // Re-pointed from deleted readUntrustedStream (ADR RB-11); not weakened.
     const payload = new Uint8Array(T + 16).fill(0x61)
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -191,9 +189,12 @@ describe('W2: T applies to the aggregate serialized response; stringify is cappe
         controller.close()
       },
     })
-    const out = await ext.readUntrustedStream!(stream)
-    expect(out).toBe(PLACEHOLDER)
-    expect(out).not.toContain('a'.repeat(8))
+    const outcome = await readBodyOutcome(new Response(stream))
+    expect(outcome.kind).toBe('oversize')
+    const limited = await readLimitedText(new Response(new Uint8Array(T + 16).fill(0x61)))
+    expect(limited.text).toBe(PLACEHOLDER)
+    expect(limited.withheld).toBe(true)
+    expect(limited.text).not.toContain('a'.repeat(8))
     expect(scrubWasInvoked()).toBe(false)
   })
 })

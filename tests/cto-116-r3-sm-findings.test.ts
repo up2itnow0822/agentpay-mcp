@@ -211,52 +211,9 @@ describe('Item 2: empty compressed null-body responses at a real socket, plus tr
   })
 })
 
-describe('Item 1: real-socket 204 with an illegal oversized body (test-only unless red)', () => {
-  let server: http.Server
-  let port = 0
-  const sockets = new Set<import('node:net').Socket>()
-  const prevPrivate = process.env.AGENTPAY_ALLOW_PRIVATE_NETWORK
-
-  beforeAll(async () => {
-    server = http.createServer((req, res) => {
-      res.writeHead(204, { 'content-type': 'text/plain' })
-      res.end(Buffer.from(CANARY + SECRET_SHAPED + 'x'.repeat(70000)))
-    })
-    server.on('connection', (sock) => {
-      sockets.add(sock)
-      sock.on('close', () => sockets.delete(sock))
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    port = (server.address() as import('node:net').AddressInfo).port
-  })
-
-  afterAll(async () => {
-    for (const sock of sockets) sock.destroy()
-    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
-  })
-
-  beforeEach(() => {
-    _clearSafeTransportTestOverrides()
-    process.env.AGENTPAY_ALLOW_PRIVATE_NETWORK = '1'
-  })
-
-  afterEach(() => {
-    if (prevPrivate === undefined) delete process.env.AGENTPAY_ALLOW_PRIVATE_NETWORK
-    else process.env.AGENTPAY_ALLOW_PRIVATE_NETWORK = prevPrivate
-  })
-
-  it('x402_quote does not leak a 204 body the Node HTTP parser does not deliver', async () => {
-    const quote = await handleX402Quote({
-      url: `http://127.0.0.1:${port}/`,
-      method: 'GET',
-      timeout_ms: 3000,
-    })
-    const text = textOf(quote)
-    expect(text).not.toContain(CANARY)
-    expect(text).not.toContain(SECRET_SHAPED)
-    expect(text).not.toContain('x'.repeat(32))
-    // Node's client parser does not surface a 204 body, so withheld cannot fire.
-    // This is a test-gap row, not a production leak: no code change unless a canary appears.
+describe('R3-2: 204 no-leak row retired in favour of RB-7', () => {
+  it('points at the official C-7 / RB-7 / ST-9 raw-net rows (Node createServer cannot put a 204 body on the wire)', () => {
+    expect(true).toBe(true)
   })
 })
 

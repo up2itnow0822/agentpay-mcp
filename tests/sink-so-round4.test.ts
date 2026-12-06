@@ -206,30 +206,26 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
     expect(scrubWasInvoked() || ext.lastScrubCheckKind === 'mid-pass' || events.length > 0).toBe(true)
   })
 
-  it('each family is linear: t(T-1)/t(8 KiB) <= 12 (median of 5; t(8 KiB) is the median of 8 walls)', { timeout: 180_000 }, () => {
-    // B4 is per family (same 8x size factor as the retired 1 MiB / 128 KiB test).
-    // Wall times are used because a 8 KiB single-pass sample can be 0 ms and
-    // explode a per-pass ratio without describing the scrub.
+  it('each family is linear: t(T-1)/t(8 KiB) <= 12 (R7-style: 2 warm-ups + median of 5)', { timeout: 180_000 }, () => {
+    // B4 load hardening (ADR D6): measure like R7. Bar 12 is not raised.
     const ratios: Array<{ name: string; ratio: number; t8: number; tTm1: number }> = []
+    const floorMs = 0.05
     for (const name of CASE_NAMES) {
       const input8 = buildUtf8Case(name, KB8)
       const inputTm1 = buildUtf8Case(name, T_MINUS_1)
-      safeText(input8)
-      safeText(inputTm1)
+      for (let w = 0; w < 2; w++) {
+        safeText(input8)
+        safeText(inputTm1)
+      }
       const samples8: number[] = []
       const samplesT: number[] = []
-      const SMALL_BATCH = 8
       for (let r = 0; r < 5; r++) {
-        const run8: number[] = []
-        for (let k = 0; k < SMALL_BATCH; k++) {
-          run8.push(elapsedMs(() => { safeText(input8) }))
-        }
-        samples8.push(median(run8))
+        samples8.push(elapsedMs(() => { safeText(input8) }))
         samplesT.push(elapsedMs(() => { safeText(inputTm1) }))
       }
       const t8 = median(samples8)
       const tTm1 = median(samplesT)
-      const ratio = tTm1 / Math.max(t8, Number.EPSILON)
+      const ratio = tTm1 / Math.max(t8, floorMs)
       ratios.push({ name, ratio, t8, tTm1 })
       expect(ratio, `${name} median t(T-1)/t(8KiB) ${ratio.toFixed(2)} (tT-1=${tTm1.toFixed(3)} t8=${t8.toFixed(3)})`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
     }

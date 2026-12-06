@@ -1,15 +1,16 @@
 /**
- * R7 1 MB bound measurement: one warm-up, then the median of 5 timed runs.
+ * R7 1 MB bound measurement: two warm-ups, then the median of 5 timed runs.
  * Helper for tests/redact.test.ts only. A one-time measurement change;
- * not a precedent for any other timing bar.
+ * not a precedent for any other timing bar (D1-d / M10).
  */
 
 export const R7_MEDIAN_BAR_MS = 500
 export const R7_PER_RUN_CAP_MS = 750
 export const R7_TIMED_RUN_COUNT = 5
+export const R7_WARMUP_COUNT = 2
 
 /** Same-run cap: median(redact ms) / max(median(baseline ms), floor). */
-export const R7_SAME_RUN_RATIO_CAP = 250
+export const R7_SAME_RUN_RATIO_CAP = 50
 export const R7_BASELINE_FLOOR_MS = 0.05
 
 export function medianMs(samples: number[]): number {
@@ -63,7 +64,7 @@ function wallHrMs(fn: () => void): number {
 }
 
 /**
- * Run `fn(input)` once as a warm-up, then five timed runs.
+ * Run `fn(input)` twice as a warm-up, then five timed runs (D1-d).
  * Times the same-run linear baseline with hrtime on each timed iteration.
  * Logs raw ms for all 6 scrub runs. Does not throw if `fn` throws mid-loop;
  * `timedMs.length` may then be less than 5 (M4).
@@ -74,9 +75,12 @@ export function measureR7Bounded(
   baseline: (_s: string) => unknown = linearBaselineScan,
 ): R7BoundedMeasurement {
   let warmupOut = ''
-  const warmupMs = wallDateMs(() => {
-    warmupOut = fn(input)
-  })
+  let warmupMs = 0
+  for (let w = 0; w < R7_WARMUP_COUNT; w++) {
+    warmupMs = wallDateMs(() => {
+      warmupOut = fn(input)
+    })
+  }
 
   const timedMs: number[] = []
   const timedOut: string[] = []
