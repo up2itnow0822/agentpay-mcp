@@ -197,34 +197,6 @@ function readKeyAt(text: string, start: number): { key: string; end: number } | 
   return { key: text.slice(start, i), end: i }
 }
 
-/**
- * Single-quoted key at `start` (the opening quote). Linear: on a miss, skipTo
- * is past bytes already scanned so an unterminated quote is never re-walked.
- */
-function readSingleQuotedKeyAt(
-  text: string,
-  start: number,
-  progress?: (at: number) => void
-): { key: string; end: number } | { skipTo: number } {
-  if (text[start] !== "'") return { skipTo: start + 1 }
-  const len = text.length
-  let i = start + 1
-  if (i >= len) return { skipTo: i }
-  if (!isKeyFirstCode(text.charCodeAt(i))) return { skipTo: start + 1 }
-  i++
-  let next = start + 65536
-  while (i < len && isKeyRestCode(text.charCodeAt(i))) {
-    i++
-    if (progress && i >= next) {
-      progress(i)
-      next = i + 65536
-    }
-  }
-  if (i < len && text[i] === "'") return { key: text.slice(start + 1, i), end: i + 1 }
-  // Unterminated or not closed immediately after the key body: do not rescan.
-  return { skipTo: Math.max(start + 1, i) }
-}
-
 function skipWs(text: string, i: number): number {
   while (i < text.length) {
     const c = text.charCodeAt(i)
@@ -522,18 +494,7 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
       advance(k, true)
       continue
     }
-    let keyInfo: { key: string; end: number } | null = null
-    if (text[i] === "'") {
-      const quotedKey = readSingleQuotedKeyAt(text, i, progressScan)
-      if ('skipTo' in quotedKey) {
-        parts.push(text.slice(i, quotedKey.skipTo))
-        advance(quotedKey.skipTo, true)
-        continue
-      }
-      keyInfo = quotedKey
-    } else {
-      keyInfo = readKeyAt(text, i)
-    }
+    const keyInfo = readKeyAt(text, i)
     if (!keyInfo) {
       parts.push(text[i]!)
       advance(i + 1, true)
@@ -553,7 +514,6 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
       break
     }
     const rawKey = keyInfo.key
-    const keySpell = text.slice(i, keyInfo.end)
     const sepThrough = text.slice(keyInfo.end, j)
     const shortNonSecret = rawKey.length < 4 && !rawKey.includes('%') && !isSensitiveTextKeyName(rawKey)
     const norm = shortNonSecret ? '' : normalizeSensitiveKeyName(decodeWireKeyName(rawKey))
@@ -563,7 +523,7 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
       const quoted = takeQuotedValue(text, j, text[j] as '"' | "'", progressScan)
       valEnd = quoted.end
       if (!shortNonSecret && shouldMaskSensitiveKeyValue(rawKey, quoted.value)) {
-        parts.push(`${keySpell}${sepThrough}[redacted]`)
+        parts.push(`${rawKey}${sepThrough}[redacted]`)
         masked = true
       }
     } else if (!shortNonSecret && SENSITIVE_KV_TO_EOL.has(norm)) {
@@ -575,10 +535,10 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
       const lineEnd = text.indexOf('\n', j)
       valEnd = lineEnd < 0 ? len : lineEnd
       if (!isR6SetCookieHeaderKey(rawKey)) {
-        parts.push(`${keySpell}${sepThrough}[redacted]`)
+        parts.push(`${rawKey}${sepThrough}[redacted]`)
         masked = true
       }
-    } else if (!shortNonSecret && text[i] !== "'" && normalizeSensitiveKeyName(rawKey) === 'setcookie') {
+    } else if (!shortNonSecret && normalizeSensitiveKeyName(rawKey) === 'setcookie') {
       const lineEnd = text.indexOf('\n', j)
       valEnd = lineEnd < 0 ? len : lineEnd
       parts.push(maskSetCookieKeyedValue(rawKey, text.slice(j, valEnd).trimEnd(), sepThrough))
@@ -587,7 +547,7 @@ function maskKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
       const unquoted = takeUnquotedValue(text, j)
       valEnd = unquoted.end
       if (shouldMaskSensitiveKeyValue(rawKey, unquoted.value)) {
-        parts.push(`${keySpell}${sepThrough}[redacted]`)
+        parts.push(`${rawKey}${sepThrough}[redacted]`)
         masked = true
       }
     } else {
@@ -715,17 +675,7 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
       advance(i + 1, true)
       continue
     }
-    let keyInfo: { key: string; end: number } | null = null
-    if (text[i] === "'") {
-      const quotedKey = readSingleQuotedKeyAt(text, i, progressScan)
-      if ('skipTo' in quotedKey) {
-        advance(quotedKey.skipTo, true)
-        continue
-      }
-      keyInfo = quotedKey
-    } else {
-      keyInfo = readKeyAt(text, i)
-    }
+    const keyInfo = readKeyAt(text, i)
     if (!keyInfo) {
       advance(i + 1, true)
       continue
@@ -742,7 +692,6 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
       break
     }
     const rawKey = keyInfo.key
-    const keySpell = text.slice(i, keyInfo.end)
     const sepThrough = text.slice(keyInfo.end, j)
     const shortNonSecret = rawKey.length < 4 && !rawKey.includes('%') && !isSensitiveTextKeyName(rawKey)
     const norm = shortNonSecret ? '' : normalizeSensitiveKeyName(decodeWireKeyName(rawKey))
@@ -752,7 +701,7 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
       const quoted = takeQuotedValue(text, j, text[j] as '"' | "'", progressScan)
       valEnd = quoted.end
       if (!shortNonSecret && shouldMaskSensitiveKeyValue(rawKey, quoted.value)) {
-        masked = `${keySpell}${sepThrough}[redacted]`
+        masked = `${rawKey}${sepThrough}[redacted]`
       }
     } else if (!shortNonSecret && SENSITIVE_KV_TO_EOL.has(norm)) {
       if (norm === 'seed' && endsWithRandomSpace(text, i)) {
@@ -762,9 +711,9 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
       const lineEnd = text.indexOf('\n', j)
       valEnd = lineEnd < 0 ? len : lineEnd
       if (!isR6SetCookieHeaderKey(rawKey)) {
-        masked = `${keySpell}${sepThrough}[redacted]`
+        masked = `${rawKey}${sepThrough}[redacted]`
       }
-    } else if (!shortNonSecret && text[i] !== "'" && normalizeSensitiveKeyName(rawKey) === 'setcookie') {
+    } else if (!shortNonSecret && normalizeSensitiveKeyName(rawKey) === 'setcookie') {
       const lineEnd = text.indexOf('\n', j)
       valEnd = lineEnd < 0 ? len : lineEnd
       masked = maskSetCookieKeyedValue(rawKey, text.slice(j, valEnd).trimEnd(), sepThrough)
@@ -772,7 +721,7 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
       const unquoted = takeUnquotedValue(text, j)
       valEnd = unquoted.end
       if (shouldMaskSensitiveKeyValue(rawKey, unquoted.value)) {
-        masked = `${keySpell}${sepThrough}[redacted]`
+        masked = `${rawKey}${sepThrough}[redacted]`
       }
     } else {
       valEnd = takeUnquotedValue(text, j).end
@@ -780,7 +729,7 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
     if (masked !== null) {
       let end = valEnd
       let n = 1
-      const follow = '\n' + keySpell + sepThrough
+      const follow = '\n' + rawKey + sepThrough
       const followLen = follow.length
       if (valEnd >= len || text[valEnd] === '\n' || text[valEnd] === '\r') {
         while (end + followLen <= len && text.startsWith(follow, end)) {
@@ -827,6 +776,63 @@ function maskSensitiveLines(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMid
 }
 
 
+function maskSingleQuotedSensitivePairsLinear(
+  text: string,
+  ctx?: Pick<ScrubDeadlineCtx, 'runPass' | 'checkMidPass'>
+): string {
+  const tick = (bytes: number): void => {
+    ctx?.checkMidPass?.(bytes)
+  }
+  const parts: string[] = []
+  let copyAt = 0
+  let i = 0
+  let bytes = 0
+  const len = text.length
+  while (i < len) {
+    if (text[i] !== "'") {
+      i++
+      continue
+    }
+    let k = i + 1
+    while (k < len && text[k] !== "'" && text[k] !== '\n' && text[k] !== '\r') k++
+    if (k >= len || text[k] !== "'") {
+      i++
+      continue
+    }
+    const rawKey = text.slice(i + 1, k)
+    let j = skipWs(text, k + 1)
+    if (text[j] !== ':' && text[j] !== '=') {
+      i = k + 1
+      continue
+    }
+    j = skipWs(text, j + 1)
+    if (text[j] !== "'") {
+      i = k + 1
+      continue
+    }
+    let v = j + 1
+    while (v < len && text[v] !== "'" && text[v] !== '\n' && text[v] !== '\r') v++
+    if (v >= len || text[v] !== "'") {
+      i = k + 1
+      continue
+    }
+    const rawVal = text.slice(j + 1, v)
+    if (shouldMaskSensitiveKeyValue(rawKey, rawVal)) {
+      if (i > copyAt) parts.push(text.slice(copyAt, i))
+      parts.push(`'${rawKey}': '[redacted]'`)
+      bytes += utf8LenRange(text, copyAt, v + 1)
+      tick(bytes)
+      copyAt = v + 1
+      i = v + 1
+      continue
+    }
+    i = v + 1
+  }
+  if (copyAt === 0) return text
+  parts.push(text.slice(copyAt))
+  return parts.join('')
+}
+
 export function maskSensitiveTextFields(
   text: string,
   ctx?: Pick<ScrubDeadlineCtx, 'runPass' | 'checkMidPass'>
@@ -834,6 +840,7 @@ export function maskSensitiveTextFields(
   if (!text) return text
   const run = ctx?.runPass ?? ((_n: string, work: () => string) => work())
   let out = run('maskJsonAndKvFieldsLinear', () => maskJsonAndKvFieldsLinear(text, ctx))
+  out = run('maskSingleQuotedSensitivePairsLinear', () => maskSingleQuotedSensitivePairsLinear(out, ctx))
   out = run('maskSensitiveLines', () => maskSensitiveLines(out, ctx))
   return out
 }
