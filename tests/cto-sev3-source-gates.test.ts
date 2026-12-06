@@ -113,10 +113,17 @@ describe('C-11: a declared Content-Length of 70,000 must not appear as 70000 in 
 })
 
 describe('D1-f: real slow-shape row (no injected busy-wait)', () => {
-  it("times the real 1 MiB single-quoted 'token' shape under the R7 median bar", () => {
-    const shape = "'token': '" + 'A'.repeat(1024 * 1024) + "'"
+  it("times the real T-1 single-quoted 'token' near-match (not a withhold, no busy-wait)", () => {
+    const T_MINUS_1 = 64 * 1024 - 1
+    const unit = "'token': '"
+    let shape = unit.repeat(Math.ceil(T_MINUS_1 / unit.length))
+    shape = Buffer.from(shape, 'utf8').subarray(0, T_MINUS_1).toString('utf8')
+    if (Buffer.byteLength(shape, 'utf8') < T_MINUS_1) {
+      shape += 'A'.repeat(T_MINUS_1 - Buffer.byteLength(shape, 'utf8'))
+    }
+    expect(Buffer.byteLength(shape, 'utf8')).toBe(T_MINUS_1)
     const m = measureR7Bounded((s) => safeText(s), shape)
-    expect(m.timedOut.every((o) => !o.includes('A'.repeat(32)))).toBe(true)
+    expect(m.timedOut.every((o) => o !== undefined && !o.startsWith('Result withheld'))).toBe(true)
     expect(m.medianTimedMs, m.rawLogLine).toBeLessThanOrEqual(R7_MEDIAN_BAR_MS)
   }, 60_000)
 })

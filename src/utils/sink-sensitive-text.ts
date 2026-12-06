@@ -50,6 +50,7 @@ const SENSITIVE_KEY_EXACT = new Set([
   'sig',
   'session',
   'pin',
+  'x402session',
 ])
 
 const SENSITIVE_KEY_SUFFIXES = ['password', 'passphrase', 'secret', 'privatekey', 'apikey', 'token'] as const
@@ -607,8 +608,9 @@ function tryJsonStringPair(
 /** Single-pass JSON-string + key=value mask; mid-pass ticks every 64 KiB at token boundaries. */
 function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMidPass'>): string {
   const needKv = text.includes(':') || text.includes('=')
-  let needJson = text.includes('"') || text.includes("'")
-  if (!needKv && !needJson) return text
+  let needDoubleJson = text.includes('"')
+  let needSingleJson = text.includes("'")
+  if (!needKv && !needDoubleJson && !needSingleJson) return text
   const parts: string[] = []
   let i = 0
   let copied = 0
@@ -659,11 +661,14 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
     }
   }
   while (i < len) {
-    if (needJson && (text[i] === '"' || text[i] === "'")) {
+    if ((needDoubleJson && text[i] === '"') || (needSingleJson && text[i] === "'")) {
       const quote = text[i] as '"' | "'"
       const keyParsed = parseJsonString(text, i, quote)
       if (!keyParsed) {
-        if (quote === '"') needJson = false
+        // No unescaped closer after this quote, so no later string of this
+        // quote type can start. Stops O(n^2) scans of '\\'' / ''\\' runs.
+        if (quote === '"') needDoubleJson = false
+        else needSingleJson = false
       } else {
         const pair = tryJsonStringPair(text, i, keyParsed)
         if (pair) {

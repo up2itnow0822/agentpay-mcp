@@ -26,4 +26,19 @@ describe("K2: single-quoted 'token': 'V' masked under C1", () => {
       expect(json, key + ' json').not.toContain(secret)
     }
   })
+
+  it('T-1 backslash-quote runs scrub (no withhold) and finish under 100 ms', () => {
+    const T_MINUS_1 = 64 * 1024 - 1
+    const withheld = safeText('A'.repeat(64 * 1024))
+    for (const unit of ["\\'", "'\\"] as const) {
+      const input = unit.repeat(Math.floor(T_MINUS_1 / unit.length))
+      const shape = input + 'x'.repeat(T_MINUS_1 - Buffer.byteLength(input, 'utf8'))
+      expect(Buffer.byteLength(shape, 'utf8')).toBe(T_MINUS_1)
+      const t0 = process.hrtime.bigint()
+      const out = safeText(shape)
+      const ms = Number(process.hrtime.bigint() - t0) / 1e6
+      expect(out, unit).not.toBe(withheld)
+      expect(ms, `${unit} ${ms.toFixed(2)}ms`).toBeLessThan(100)
+    }
+  })
 })

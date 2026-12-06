@@ -385,6 +385,41 @@ describe('Official Sev3 transport rows (N5)', () => {
       await server.close()
     }
   })
+
+  it('valid non-BMP UTF-8 (emoji) is ok, not lone_surrogate', async () => {
+    const body = Buffer.from('hello 😀 world', 'utf8')
+    const server = await listenRaw(() => ({
+      status: 200,
+      headers: { 'Content-Type': 'text/plain', 'Content-Length': body.length },
+      body,
+    }))
+    try {
+      const res = await productionTransport()(server.url('/emoji'), { method: 'GET' })
+      const outcome = await readBodyOutcome(res)
+      expect(outcome.kind).toBe('ok')
+      if (outcome.kind === 'ok') expect(outcome.text).toBe('hello 😀 world')
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('gzip that stalls before the first body byte is stall (peekFirst respects abort)', async () => {
+    const server = await listenRaw(() => ({
+      status: 200,
+      headers: { 'Content-Type': 'text/plain', 'Content-Encoding': 'gzip' },
+      body: [{ stallMs: 4000 }],
+    }))
+    try {
+      const res = await productionTransport()(server.url('/gz-no-first-byte'), {
+        method: 'GET',
+        signal: AbortSignal.timeout(1500),
+      })
+      const outcome = await readBodyOutcome(res)
+      expect(outcome.kind).toBe('stall')
+    } finally {
+      await server.close()
+    }
+  })
 })
 
 describe('Official Sev3 paid handler rows', () => {

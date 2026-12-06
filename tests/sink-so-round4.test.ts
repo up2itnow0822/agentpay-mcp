@@ -209,7 +209,6 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
   it('each family is linear: t(T-1)/t(8 KiB) <= 12 (R7-style: 2 warm-ups + median of 5)', { timeout: 180_000 }, () => {
     // B4 load hardening (ADR D6): measure like R7. Bar 12 is not raised.
     const ratios: Array<{ name: string; ratio: number; t8: number; tTm1: number }> = []
-    const floorMs = 0.05
     for (const name of CASE_NAMES) {
       const input8 = buildUtf8Case(name, KB8)
       const inputTm1 = buildUtf8Case(name, T_MINUS_1)
@@ -225,7 +224,7 @@ describe('CTO (a) mid-pass deadline, linearity, and 64 KiB scanner boundaries', 
       }
       const t8 = median(samples8)
       const tTm1 = median(samplesT)
-      const ratio = tTm1 / Math.max(t8, floorMs)
+      const ratio = tTm1 / Math.max(t8, Number.EPSILON)
       ratios.push({ name, ratio, t8, tTm1 })
       expect(ratio, `${name} median t(T-1)/t(8KiB) ${ratio.toFixed(2)} (tT-1=${tTm1.toFixed(3)} t8=${t8.toFixed(3)})`).toBeLessThanOrEqual(LINEARITY_MAX_RATIO)
     }

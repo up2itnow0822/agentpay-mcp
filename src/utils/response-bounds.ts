@@ -106,10 +106,26 @@ function hasChunked(res: IncomingMessage): boolean {
   return /\bchunked\b/i.test(token)
 }
 
+function hasLoneSurrogate(text: string): boolean {
+  // UTF-16 trail/lead units that do not form a valid pair. A valid non-BMP
+  // character (emoji) is a paired surrogate and must stay ok.
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const n = text.charCodeAt(i + 1)
+      if (n < 0xdc00 || n > 0xdfff) return true
+      i++
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
 function utf8OrUnrenderable(buf: Buffer): BodyOutcome {
   try {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(buf)
-    if (/[\uD800-\uDFFF]/.test(text)) {
+    if (hasLoneSurrogate(text)) {
       return { kind: 'unrenderable', reason: 'lone_surrogate' }
     }
     return { kind: 'ok', text, bytes: buf.length, completeness: 'proven' }
@@ -289,7 +305,11 @@ async function readStreaming(args: StreamArgs): Promise<BodyOutcome> {
     const enc = encoding as BodyEncoding
     // Peek first byte of a br stream for the lgwin-24 refusal (Flag 5).
     let decoder: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress
-    const first = await peekFirst(res)
+    const first = await peekFirst(res, signal)
+    if (signal?.aborted) {
+      res.destroy()
+      return { kind: 'stall' }
+    }
     if (first && first.length > 0) {
       if (first.length > maxWireBytes) {
         res.destroy()
@@ -409,28 +429,40 @@ function decoderFor(encoding: BodyEncoding): zlib.Gunzip | zlib.Inflate | zlib.B
   }
 }
 
-function peekFirst(res: IncomingMessage): Promise<Buffer | null> {
+function peekFirst(res: IncomingMessage, signal?: AbortSignal): Promise<Buffer | null> {
   return new Promise((resolve) => {
-    const onReadable = () => {
-      const chunk = res.read() as Buffer | null
+    let settled = false
+    const finish = (chunk: Buffer | null) => {
+      if (settled) return
+      settled = true
       cleanup()
       resolve(chunk && chunk.length > 0 ? chunk : null)
     }
-    const onEnd = () => {
-      cleanup()
-      resolve(null)
+    const onReadable = () => {
+      finish(res.read() as Buffer | null)
     }
+    const onEnd = () => finish(null)
+    const onAbort = () => finish(null)
     const cleanup = () => {
       res.off('readable', onReadable)
       res.off('end', onEnd)
+      res.off('close', onEnd)
+      res.off('error', onEnd)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    if (signal?.aborted) {
+      finish(null)
+      return
     }
     res.pause()
     res.on('readable', onReadable)
     res.on('end', onEnd)
+    res.on('close', onEnd)
+    res.on('error', onEnd)
+    signal?.addEventListener('abort', onAbort, { once: true })
     const already = res.read() as Buffer | null
     if (already && already.length > 0) {
-      cleanup()
-      resolve(already)
+      finish(already)
     }
   })
 }
