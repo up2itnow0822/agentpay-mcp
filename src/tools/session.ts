@@ -39,6 +39,7 @@ import {
   DefiniteSpendFailure,
   PostSettlementSpendError,
   runClassifiedSpend,
+  peekSettledSpendIntent,
   sessionStartIntentIdentity,
   withKeyedLock,
   withSpendIntent,
@@ -46,6 +47,7 @@ import {
   x402PaymentScope,
 } from '../utils/spend-intent.js';
 import {
+  annotateX402Settlement,
   nextX402SettlementSeq,
   recordX402Settlement,
 } from '../utils/x402-receipt-log.js';
@@ -226,6 +228,23 @@ export async function handleX402SessionStart(
     const approvedPayTo = assertPayableX402Recipient(input.pay_to);
     const endpointUrl = assertSafeUrl(input.endpoint);
 
+    // A settled durable withhold must be replayed even if a session was granted
+    // (Q2-d) and even after the session store is cleared — never hidden by
+    // findSessionForUrl, and never paid a second time.
+    const intent = sessionStartIntentIdentity({ endpoint: endpointUrl.href });
+    const replayCached = () => {
+      const cached = peekSettledSpendIntent<SessionStartResult>(intent.key);
+      if (cached?.durableWithhold) {
+        return {
+          content: cached.content,
+          ...(cached.isError ? { isError: true } : {}),
+        };
+      }
+      return undefined;
+    };
+    const cachedEarly = replayCached();
+    if (cachedEarly) return cachedEarly;
+
     // Fast path: an active local session already paid for this URL.
     const early = findSessionForUrl(input.endpoint);
     if (early) {
@@ -235,25 +254,25 @@ export async function handleX402SessionStart(
     // Serialise starts per canonical host (every alias of a host is one key),
     // then re-check: two overlapping starts (or a retry racing the original)
     // can never both reach the wallet (F1).
-    const intent = sessionStartIntentIdentity({ endpoint: endpointUrl.href });
     const paymentScope = x402PaymentScope(endpointUrl, approvedPayTo);
     return await withKeyedLock(intent.key, async () => {
+      const cachedLocked = replayCached();
+      if (cachedLocked) return cachedLocked;
       const active = findSessionForUrl(input.endpoint);
       if (active) {
         return { content: [textContent(describeReusedSession(active, config.chainId))] };
       }
 
       // Host/payee locks are enforced by withSpendIntent admission (lockScope).
+      // Clean grants stay out of the spend cache (an ended session must be
+      // purchasable again). A durable withhold is cached and never re-pays.
       const { value } = await withSpendIntent(
         intent.key,
         () => startPaidSession(input, { cap, approvedPayTo, timeoutMs, intentKey: intent.key }),
         {
           fingerprint: intent.fingerprint,
-          // The session store is the record of a completed purchase; a settled
-          // result is never replayed from this cache (an ended session must be
-          // purchasable again). Failures after settlement still lock — this
-          // intent, and with it the host and payee.
-          shouldSettle: () => false,
+          shouldSettle: (r) => Boolean(r.durableWithhold),
+          durableWhen: (r) => Boolean(r.durableWithhold),
           lockScope: x402LockScope(paymentScope),
         }
       );
@@ -327,10 +346,20 @@ function describeReusedSession(
  *     receipt is recorded the moment the payment completes, before any of
  *     those steps can fail.
  */
+type SessionStartResult = {
+  content: Array<{ type: 'text'; text: string }>
+  isError?: boolean
+  durableWithhold?: boolean
+  kind?: string
+  reason?: string
+  completeness?: 'proven' | 'unproven'
+  source?: 'measured' | 'declared'
+}
+
 async function startPaidSession(
   input: X402SessionStartInput,
   ctx: { cap: string; approvedPayTo: string; timeoutMs: number; intentKey: string }
-): Promise<ToolResult> {
+): Promise<SessionStartResult> {
   const config = getConfig();
   const wallet = getWallet();
   const transport = createSafeTransport();
@@ -470,6 +499,7 @@ async function startPaidSession(
       return {
         content: [textContent(unpaid.text)],
         ...(unpaid.isError ? { isError: true } : {}),
+        durableWithhold: unpaid.durableWithhold,
       };
     }
   }
@@ -521,7 +551,21 @@ async function startPaidSession(
   out += `  Check session status with \`x402_session_status\`.\n\n`;
   out += `📄 **Initial Response** (${response.status})\n`;
   const started = appendUntrustedOutcome(out, startOutcome, 4000, { paid: true });
-  return { content: [textContent(started.text)], ...(started.isError ? { isError: true } : {}) };
+  annotateX402Settlement(ctx.intentKey, {
+    kind: started.kind,
+    ...(started.reason ? { reason: started.reason } : {}),
+    ...(started.completeness ? { completeness: started.completeness } : {}),
+    ...(started.source ? { source: started.source } : {}),
+  });
+  return {
+    content: [textContent(started.text)],
+    ...(started.isError ? { isError: true } : {}),
+    durableWithhold: started.durableWithhold,
+    kind: started.kind,
+    ...(started.reason ? { reason: started.reason } : {}),
+    ...(started.completeness ? { completeness: started.completeness } : {}),
+    ...(started.source ? { source: started.source } : {}),
+  };
 }
 
 // ─── x402_session_fetch ────────────────────────────────────────────────────

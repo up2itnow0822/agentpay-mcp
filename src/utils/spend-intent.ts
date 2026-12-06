@@ -1764,6 +1764,14 @@ type SpendIntentOptions<T> = {
   lockScope?: readonly string[]
 }
 
+/** Peek a settled intent without running it. Used so a durable withhold replay is not hidden by a later session lookup. */
+export function peekSettledSpendIntent<T>(key: string): T | undefined {
+  ensureJournalLoaded()
+  pruneExpired()
+  const existing = touch(settledDurable, key) ?? settledEphemeral.get(key)
+  return existing ? (existing.value as T) : undefined
+}
+
 export async function withSpendIntent<T>(
   key: string,
   run: () => Promise<T>,

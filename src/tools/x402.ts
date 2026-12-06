@@ -62,6 +62,7 @@ import {
   recordX402Settlement,
   nextX402SettlementSeq,
   recordX402SettlementReplay,
+  annotateX402Settlement,
 } from '../utils/x402-receipt-log.js';
 
 /** 402 offers no payable Base option. Retryable; nothing was broadcast. */
@@ -667,6 +668,14 @@ export async function handleX402Pay(
 
         out += `\n📄 **Response Body**\n`;
         const built = appendUntrustedOutcome(out, paidOutcome, 8000, { paid: paymentMade });
+        if (paymentMade) {
+          annotateX402Settlement(intent.key, {
+            kind: built.kind,
+            ...(built.reason ? { reason: built.reason } : {}),
+            ...(built.completeness ? { completeness: built.completeness } : {}),
+            ...(built.source ? { source: built.source } : {}),
+          });
+        }
         return {
           text: built.text,
           charged: paymentMade,

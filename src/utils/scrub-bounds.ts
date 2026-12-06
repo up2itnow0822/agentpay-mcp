@@ -119,6 +119,9 @@ export function noteSizeWithhold(): void {
 
 export type WithholdReason = 'size' | 'encode' | 'cap' | 'deadline'
 export let lastWithholdReason: WithholdReason | undefined
+export function setLastWithholdReason(reason: WithholdReason | undefined): void {
+  lastWithholdReason = reason
+}
 
 function hasLoneSurrogate(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -319,6 +322,7 @@ export function createDeadlineCtx(deadlineMs: number): ScrubDeadlineCtx {
   const check = (): void => {
     lastScrubCheckKind = 'boundary'
     if (scrubNow() - start > deadlineNs) {
+      lastWithholdReason = 'deadline'
       throw new ScrubBudgetExceededError()
     }
   }
@@ -329,6 +333,7 @@ export function createDeadlineCtx(deadlineMs: number): ScrubDeadlineCtx {
     lastScrubIntervalMs.push({ offset: inputOffset, ms: Number(now - intervalT0) / 1e6 })
     intervalT0 = now
     if (now - start > deadlineNs) {
+      lastWithholdReason = 'deadline'
       throw new ScrubBudgetExceededError()
     }
   }

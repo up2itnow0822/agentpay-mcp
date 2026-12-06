@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import type { Address, Hash } from 'viem';
 import { formatEther, formatUnits } from 'viem';
 import { z } from 'zod';
-import { PRE_SCRUB_CUT_MARKER, enforceWithholdOnSize, SCRUB_BUDGET_PLACEHOLDER } from './scrub-bounds.js';
+import { PRE_SCRUB_CUT_MARKER, enforceWithholdOnSize, lastWithholdReason, SCRUB_BUDGET_PLACEHOLDER } from './scrub-bounds.js';
 import {
   PAID_UNRENDERABLE_SENTENCE,
   UNPROVEN_COMPLETENESS_SENTENCE,
@@ -612,18 +612,36 @@ export function appendUntrustedBody(
  * D2: map a typed body outcome onto the tool text. Lock-class outcomes are
  * flagged so the paid path throws BodyReadError rather than settling.
  */
-export function appendUntrustedOutcome(
-  trusted: string,
-  outcome: BodyOutcome,
-  maxLen: number,
-  opts: { paid: boolean },
-): {
+export type UntrustedOutcomeRender = {
   text: string
   isError: boolean
   withheld: boolean
   durableWithhold: boolean
   lock: boolean
-} {
+  kind: BodyOutcome['kind']
+  reason?: 'invalid_utf8' | 'lone_surrogate' | 'scrub_deadline' | 'scrub_cap' | 'wire_cap' | 'declared_cap' | 'reset' | 'parse' | 'unsupported_encoding'
+  completeness?: 'proven' | 'unproven'
+  source?: 'measured' | 'declared'
+}
+
+function formattingWithholdReason(): 'scrub_deadline' | 'scrub_cap' {
+  return lastWithholdReason === 'deadline' ? 'scrub_deadline' : 'scrub_cap'
+}
+
+function withOutcomeTags(built: Omit<UntrustedOutcomeRender, 'kind' | 'reason' | 'completeness' | 'source'>, outcome: BodyOutcome): UntrustedOutcomeRender {
+  const tagged: UntrustedOutcomeRender = { ...built, kind: outcome.kind }
+  if (outcome.kind === 'unrenderable' || outcome.kind === 'transport_error') tagged.reason = outcome.reason
+  if (outcome.kind === 'ok') tagged.completeness = outcome.completeness
+  if (outcome.kind === 'oversize') tagged.source = outcome.source
+  return tagged
+}
+
+export function appendUntrustedOutcome(
+  trusted: string,
+  outcome: BodyOutcome,
+  maxLen: number,
+  opts: { paid: boolean },
+): UntrustedOutcomeRender {
   const head = trusted.endsWith('\n') || trusted.length === 0 ? trusted : trusted + '\n'
   switch (outcome.kind) {
     case 'ok': {
@@ -633,48 +651,48 @@ export function appendUntrustedOutcome(
       }
       const formatted = formatUntrustedBody(outcome.text, maxLen)
       if (isWithheldUntrustedText(formatted)) {
-        return appendUntrustedOutcome(trusted, { kind: 'unrenderable', reason: 'invalid_utf8' }, maxLen, opts)
+        return appendUntrustedOutcome(trusted, { kind: 'unrenderable', reason: formattingWithholdReason() }, maxLen, opts)
       }
-      return { text: prefix + formatted, isError: false, withheld: false, durableWithhold: false, lock: false }
+      return withOutcomeTags({ text: prefix + formatted, isError: false, withheld: false, durableWithhold: false, lock: false }, outcome)
     }
     case 'bodyless':
-      return {
+      return withOutcomeTags({
         text: head + '(no response body)\n',
         isError: false,
         withheld: false,
         durableWithhold: false,
         lock: false,
-      }
+      }, outcome)
     case 'oversize': {
       const paid = opts.paid ? PAID_BODY_WITHHELD_SENTENCE + '\n' : ''
-      return {
+      return withOutcomeTags({
         text: head + paid + SCRUB_BUDGET_PLACEHOLDER,
         isError: true,
         withheld: true,
         durableWithhold: true,
         lock: false,
-      }
+      }, outcome)
     }
     case 'unrenderable': {
       const paid = opts.paid ? PAID_UNRENDERABLE_SENTENCE + '\n' : ''
-      return {
+      return withOutcomeTags({
         text: head + paid + SCRUB_BUDGET_PLACEHOLDER,
         isError: true,
         withheld: true,
         durableWithhold: true,
         lock: false,
-      }
+      }, outcome)
     }
     case 'decode_failure':
     case 'stall':
     case 'transport_error':
-      return {
+      return withOutcomeTags({
         text: head + SCRUB_BUDGET_PLACEHOLDER,
         isError: true,
         withheld: true,
         durableWithhold: false,
         lock: true,
-      }
+      }, outcome)
     default: {
       const _x: never = outcome
       void _x
@@ -684,6 +702,8 @@ export function appendUntrustedOutcome(
         withheld: true,
         durableWithhold: false,
         lock: true,
+        kind: 'transport_error',
+        reason: 'parse',
       }
     }
   }

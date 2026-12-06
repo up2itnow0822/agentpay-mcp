@@ -60,6 +60,7 @@ export function runScrubWithBounds(text: string, scrub: (s: string, ctx: ScrubDe
   if (bytes > cap) {
     const capMs = capT0 ? Number((typeof process.hrtime !== 'undefined' ? process.hrtime.bigint() : capT0) - capT0) / 1e6 : 0
     notePreScrubCap(bytes, capMs)
+    bounds.setLastWithholdReason('cap')
     emitScrubBudgetExceeded()
     return SCRUB_BUDGET_PLACEHOLDER
   }
@@ -71,6 +72,7 @@ export function runScrubWithBounds(text: string, scrub: (s: string, ctx: ScrubDe
     return applyPostScrubTailDrop(gated.proceed, out, cap)
   } catch (e) {
     if (e instanceof ScrubBudgetExceededError) {
+      bounds.setLastWithholdReason('deadline')
       emitScrubBudgetExceeded()
       return SCRUB_BUDGET_PLACEHOLDER
     }

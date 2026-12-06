@@ -14,7 +14,7 @@ export type BodyOutcome =
   | { kind: 'ok'; text: string; bytes: number; completeness: 'proven' | 'unproven' }
   | { kind: 'bodyless' }
   | { kind: 'oversize'; source: 'measured' | 'declared' }
-  | { kind: 'unrenderable'; reason: 'invalid_utf8' | 'lone_surrogate' }
+  | { kind: 'unrenderable'; reason: 'invalid_utf8' | 'lone_surrogate' | 'scrub_deadline' | 'scrub_cap' }
   | { kind: 'decode_failure'; encoding: BodyEncoding }
   | { kind: 'stall' }
   | {
@@ -178,7 +178,7 @@ export async function readRemoteBody(opts: BoundReadOptions): Promise<BodyOutcom
     return { kind: 'stall' }
   }
 
-  return readStreaming({ res, signal, maxWireBytes, encoding, T, declared })
+  return readStreaming({ res, signal, maxWireBytes, encoding, T, declared, method, status })
 }
 
 interface StreamArgs {
@@ -188,10 +188,12 @@ interface StreamArgs {
   encoding: 'identity' | BodyEncoding
   T: number
   declared?: number
+  method: string
+  status: number
 }
 
 async function readStreaming(args: StreamArgs): Promise<BodyOutcome> {
-  const { res, signal, maxWireBytes, encoding, T, declared } = args
+  const { res, signal, maxWireBytes, encoding, T, declared, method, status } = args
   const chunks: Buffer[] = []
   let wire = 0
   let decoded = 0
@@ -249,6 +251,16 @@ async function readStreaming(args: StreamArgs): Promise<BodyOutcome> {
 
   const framed = declared !== undefined || hasChunked(res) || encoding !== 'identity'
   const completeness: 'proven' | 'unproven' = framed ? 'proven' : 'unproven'
+  // R-1: unproven ok only for identity, 2xx, GET/POST. Anything else, including
+  // an unframed close-delimited 402, must fail typed (never ok).
+  if (completeness === 'unproven') {
+    const m = method.toUpperCase()
+    const r1ok =
+      encoding === 'identity' && status >= 200 && status < 300 && (m === 'GET' || m === 'POST')
+    if (!r1ok) {
+      return { kind: 'transport_error', reason: 'parse' }
+    }
+  }
   return { kind: 'ok', text: classified.text, bytes: classified.bytes, completeness }
 
   async function pullIdentity(): Promise<BodyOutcome | undefined> {
@@ -306,17 +318,24 @@ async function readStreaming(args: StreamArgs): Promise<BodyOutcome> {
     // Peek first byte of a br stream for the lgwin-24 refusal (Flag 5).
     let decoder: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress
     const first = await peekFirst(res, signal)
-    if (signal?.aborted) {
+    if (first.type === 'abort' || signal?.aborted) {
       res.destroy()
       return { kind: 'stall' }
     }
-    if (first && first.length > 0) {
-      if (first.length > maxWireBytes) {
+    // A first-byte RST may fire before peekFirst attaches; readStreaming's
+    // error listener already latched reset / sawSocketError.
+    if (first.type === 'reset' || reset || sawSocketError) {
+      res.destroy()
+      return { kind: 'transport_error', reason: 'reset' }
+    }
+    const firstChunk = first.type === 'chunk' ? first.chunk : undefined
+    if (firstChunk && firstChunk.length > 0) {
+      if (firstChunk.length > maxWireBytes) {
         res.destroy()
         return { kind: 'transport_error', reason: 'wire_cap' }
       }
       if (enc === 'br') {
-        const bits = brotliWindowBits(first[0]!)
+        const bits = brotliWindowBits(firstChunk[0]!)
         if (bits > MAX_BROTLI_WINDOW_BITS) {
           res.destroy()
           return { kind: 'transport_error', reason: 'unsupported_encoding' }
@@ -377,8 +396,8 @@ async function readStreaming(args: StreamArgs): Promise<BodyOutcome> {
         return true
       }
 
-      if (first && first.length > 0) {
-        if (!writeWire(first)) return
+      if (firstChunk && firstChunk.length > 0) {
+        if (!writeWire(firstChunk)) return
       }
 
       decoder.on('drain', () => res.resume())
@@ -429,40 +448,80 @@ function decoderFor(encoding: BodyEncoding): zlib.Gunzip | zlib.Inflate | zlib.B
   }
 }
 
-function peekFirst(res: IncomingMessage, signal?: AbortSignal): Promise<Buffer | null> {
+type PeekFirst =
+  | { type: 'chunk'; chunk: Buffer }
+  | { type: 'end' }
+  | { type: 'reset' }
+  | { type: 'abort' }
+
+function peekFirst(res: IncomingMessage, signal?: AbortSignal): Promise<PeekFirst> {
   return new Promise((resolve) => {
     let settled = false
-    const finish = (chunk: Buffer | null) => {
+    const finish = (result: PeekFirst) => {
       if (settled) return
       settled = true
       cleanup()
-      resolve(chunk && chunk.length > 0 ? chunk : null)
+      resolve(result)
     }
     const onReadable = () => {
-      finish(res.read() as Buffer | null)
+      const chunk = res.read() as Buffer | null
+      if (chunk && chunk.length > 0) finish({ type: 'chunk', chunk })
     }
-    const onEnd = () => finish(null)
-    const onAbort = () => finish(null)
+    const sock = res.socket
+    const onEnd = () => {
+      // Node may emit 'end' (and even complete=true) on a close-delimited
+      // identity-less body, then the RST error on the next tick. Prefer reset.
+      setImmediate(() => {
+        if (settled) return
+        const err = (res as { errored?: Error | null }).errored || (sock as { errored?: Error | null } | undefined)?.errored
+        finish(err ? { type: 'reset' } : { type: 'end' })
+      })
+    }
+    const onReset = () => finish({ type: 'reset' })
+    const onClose = () => {
+      setImmediate(() => {
+        if (settled) return
+        const err = (res as { errored?: Error | null }).errored || (sock as { errored?: Error | null } | undefined)?.errored
+        if (err) finish({ type: 'reset' })
+        else if (res.readableEnded || res.complete) finish({ type: 'end' })
+        else finish({ type: 'reset' })
+      })
+    }
+    const onAbort = () => finish({ type: 'abort' })
     const cleanup = () => {
       res.off('readable', onReadable)
       res.off('end', onEnd)
-      res.off('close', onEnd)
-      res.off('error', onEnd)
+      res.off('close', onClose)
+      res.off('error', onReset)
+      sock?.off('error', onReset)
       signal?.removeEventListener('abort', onAbort)
     }
     if (signal?.aborted) {
-      finish(null)
+      finish({ type: 'abort' })
+      return
+    }
+    const alreadyErr = (res as { errored?: Error | null }).errored
+    if (alreadyErr || (res.destroyed && !res.readableEnded && !res.complete)) {
+      finish({ type: 'reset' })
+      return
+    }
+    if (res.readableEnded || res.complete) {
+      const leftover = res.read() as Buffer | null
+      if (leftover && leftover.length > 0) finish({ type: 'chunk', chunk: leftover })
+      else finish({ type: 'end' })
       return
     }
     res.pause()
     res.on('readable', onReadable)
     res.on('end', onEnd)
-    res.on('close', onEnd)
-    res.on('error', onEnd)
+    // close without end is a drop/reset, not a clean end (C-3 / ST-4).
+    res.on('close', onClose)
+    res.on('error', onReset)
+    sock?.on('error', onReset)
     signal?.addEventListener('abort', onAbort, { once: true })
     const already = res.read() as Buffer | null
     if (already && already.length > 0) {
-      finish(already)
+      finish({ type: 'chunk', chunk: already })
     }
   })
 }
