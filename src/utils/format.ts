@@ -7,6 +7,12 @@ import type { Address, Hash } from 'viem';
 import { formatEther, formatUnits } from 'viem';
 import { z } from 'zod';
 import { PRE_SCRUB_CUT_MARKER, enforceWithholdOnSize, SCRUB_BUDGET_PLACEHOLDER } from './scrub-bounds.js';
+import {
+  PAID_UNRENDERABLE_SENTENCE,
+  UNPROVEN_COMPLETENESS_SENTENCE,
+  type BodyOutcome,
+} from './response-bounds.js'
+
 import { REDACTION_GUARD_ERROR_TEXT } from './tool-guard.js';
 import { safeErrorText, safeText, ScrubBudgetExceededError, toolText } from './sink.js';
 export { redactSecrets } from './sink.js';
@@ -598,6 +604,89 @@ export function appendUntrustedBody(
     return appendUntrustedBody(trusted, formatted, maxLen, { ...opts, withheld: true })
   }
   return { text: trusted + formatted, withheld: false }
+}
+
+
+
+/**
+ * D2: map a typed body outcome onto the tool text. Lock-class outcomes are
+ * flagged so the paid path throws BodyReadError rather than settling.
+ */
+export function appendUntrustedOutcome(
+  trusted: string,
+  outcome: BodyOutcome,
+  maxLen: number,
+  opts: { paid: boolean },
+): {
+  text: string
+  isError: boolean
+  withheld: boolean
+  durableWithhold: boolean
+  lock: boolean
+} {
+  const head = trusted.endsWith('\n') || trusted.length === 0 ? trusted : trusted + '\n'
+  switch (outcome.kind) {
+    case 'ok': {
+      let prefix = trusted
+      if (opts.paid && outcome.completeness === 'unproven') {
+        prefix = head + UNPROVEN_COMPLETENESS_SENTENCE + '\n'
+      }
+      const formatted = formatUntrustedBody(outcome.text, maxLen)
+      if (isWithheldUntrustedText(formatted)) {
+        return appendUntrustedOutcome(trusted, { kind: 'unrenderable', reason: 'invalid_utf8' }, maxLen, opts)
+      }
+      return { text: prefix + formatted, isError: false, withheld: false, durableWithhold: false, lock: false }
+    }
+    case 'bodyless':
+      return {
+        text: head + '(no response body)\n',
+        isError: false,
+        withheld: false,
+        durableWithhold: false,
+        lock: false,
+      }
+    case 'oversize': {
+      const paid = opts.paid ? PAID_BODY_WITHHELD_SENTENCE + '\n' : ''
+      return {
+        text: head + paid + SCRUB_BUDGET_PLACEHOLDER,
+        isError: true,
+        withheld: true,
+        durableWithhold: true,
+        lock: false,
+      }
+    }
+    case 'unrenderable': {
+      const paid = opts.paid ? PAID_UNRENDERABLE_SENTENCE + '\n' : ''
+      return {
+        text: head + paid + SCRUB_BUDGET_PLACEHOLDER,
+        isError: true,
+        withheld: true,
+        durableWithhold: true,
+        lock: false,
+      }
+    }
+    case 'decode_failure':
+    case 'stall':
+    case 'transport_error':
+      return {
+        text: head + SCRUB_BUDGET_PLACEHOLDER,
+        isError: true,
+        withheld: true,
+        durableWithhold: false,
+        lock: true,
+      }
+    default: {
+      const _x: never = outcome
+      void _x
+      return {
+        text: head + SCRUB_BUDGET_PLACEHOLDER,
+        isError: true,
+        withheld: true,
+        durableWithhold: false,
+        lock: true,
+      }
+    }
+  }
 }
 
 export function formatUntrustedBody(body: string, maxLen: number): string {

@@ -1746,6 +1746,8 @@ function releaseStateDirLock(): void {
 
 type SpendIntentOptions<T> = {
   durable?: boolean
+  /** If set, a settled result may become durable even when `durable` was false (D1-a withheld). */
+  durableWhen?: (_value: T) => boolean
   fingerprint?: string
   shouldSettle?: (_value: T) => boolean
   /**
@@ -1845,7 +1847,7 @@ async function admitAndRun<T>(
     const entry: SettledIntent<T> = {
       settledAt: Date.now(),
       value,
-      durable: Boolean(options?.durable),
+      durable: Boolean(options?.durable) || Boolean(options?.durableWhen?.(value)),
       fingerprint,
     }
     if (entry.durable) {

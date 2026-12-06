@@ -18,6 +18,7 @@ import {
   formatError,
   formatUntrustedBody,
   appendUntrustedBody,
+  appendUntrustedOutcome,
   sanitizeUntrustedInline,
   sanitizeUntrustedList,
   sanitizeUntrustedUrl,
@@ -36,8 +37,9 @@ import { fetchWithSessionCredentials } from '../utils/session-fetch.js';
 import {
   assertSafeUrl,
   createSafeTransport,
-  readLimitedText,
+  readBodyOutcome,
 } from '../utils/safe-fetch.js';
+import { BodyReadError, paidLockCause } from '../utils/response-bounds.js';
 import {
   assertPaymentCap,
   assertPayableX402Recipient,
@@ -348,6 +350,26 @@ export const x402PayTool = {
 
 // ─── Handler ───────────────────────────────────────────────────────────────
 
+
+async function renderRemoteBody(
+  response: Response,
+  trusted: string,
+  paid: boolean,
+  maxLen: number,
+): Promise<{ text: string; isError: boolean; withheld: boolean; durableWithhold: boolean }> {
+  const outcome = await readBodyOutcome(response);
+  const built = appendUntrustedOutcome(trusted, outcome, maxLen, { paid });
+  if (paid && built.lock) {
+    throw new BodyReadError(
+      outcome.kind === 'decode_failure' || outcome.kind === 'stall' || outcome.kind === 'transport_error'
+        ? outcome
+        : { kind: 'transport_error', reason: 'parse' },
+      paidLockCause(outcome),
+    );
+  }
+  return built;
+}
+
 export async function handleX402Pay(
   input: X402PayInput
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
@@ -396,8 +418,6 @@ export async function handleX402Pay(
 
         // If server accepted the session (2xx/3xx), record it and return
         if (response.status !== 402) {
-          const limited = await readLimitedText(response);
-          const responseText = limited.text;
           recordSessionCall(activeSession.sessionId);
 
           const ttlRemaining = activeSession.expiresAt - Math.floor(Date.now() / 1000);
@@ -414,8 +434,8 @@ export async function handleX402Pay(
           out += `  TTL:        ${Math.ceil(ttlRemaining / 60)}m remaining\n`;
           out += `  Calls:      ${activeSession.callCount}\n`;
           out += `\n📄 **Response Body**\n`;
-          const built = appendUntrustedBody(out, responseText, 8000, { withheld: limited.withheld });
-          return { content: [textContent(built.text)], ...(built.withheld ? { isError: true } : {}) };
+          const built = await renderRemoteBody(response, out, false, 8000);
+          return { content: [textContent(built.text)], ...(built.isError ? { isError: true } : {}) };
         }
 
         // Server returned 402 despite session headers — fall through to payment
@@ -504,8 +524,7 @@ export async function handleX402Pay(
         };
 
         let response: Response;
-        let responseText: string;
-        let responseWithheld: true | undefined;
+        let paidOutcome: import('../utils/response-bounds.js').BodyOutcome;
         // Captured before the body read so a body-read failure keeps the paid-response URL.
         let paidResponseUrl: string | undefined;
         try {
@@ -525,14 +544,21 @@ export async function handleX402Pay(
               // Bounded read: the body is truncated for display, never
               // buffered whole (F8). A stream error after payment is still
               // classified post-settlement below.
-              const limited = await readLimitedText(next);
-              return { response: next, responseText: limited.text, withheld: limited.withheld };
+              const outcome = await readBodyOutcome(next);
+              if (
+                paymentMade &&
+                (outcome.kind === 'decode_failure' ||
+                  outcome.kind === 'stall' ||
+                  outcome.kind === 'transport_error')
+              ) {
+                throw new BodyReadError(outcome, paidLockCause(outcome));
+              }
+              return { response: next, outcome };
             },
             { lockAfterBroadcast: true }
           );
           response = paid.response;
-          responseText = paid.responseText;
-          responseWithheld = paid.withheld;
+          paidOutcome = paid.outcome;
         } catch (error: unknown) {
           if (!paymentMade) {
             paidClient.disposeUnusedReservation(error);
@@ -581,8 +607,9 @@ export async function handleX402Pay(
 
         if (response.status === 402 && !paymentMade) {
           paidClient.releaseUnusedReservation();
+          const quoteText = paidOutcome.kind === 'ok' ? paidOutcome.text : '';
           throw new X402UnsupportedRequirementError(
-            describeUnsupported402(input, response, responseText, config.chainId)
+            describeUnsupported402(input, response, quoteText, config.chainId)
           );
         }
 
@@ -639,14 +666,17 @@ export async function handleX402Pay(
         }
 
         out += `\n📄 **Response Body**\n`;
-        const built = appendUntrustedBody(out, responseText, 8000, {
-          paid: paymentMade,
-          withheld: responseWithheld,
-        });
-        return { text: built.text, charged: paymentMade, isError: built.withheld };
+        const built = appendUntrustedOutcome(out, paidOutcome, 8000, { paid: paymentMade });
+        return {
+          text: built.text,
+          charged: paymentMade,
+          isError: built.isError,
+          durableWithhold: built.durableWithhold,
+        };
       },
       {
-        durable: true,
+        durable: Boolean(input.idempotencyKey?.trim()),
+        durableWhen: (result) => Boolean(result.durableWithhold),
         fingerprint: intent.fingerprint,
         shouldSettle: (result) => result.charged,
         lockScope: x402LockScope(paymentScope),
@@ -771,8 +801,8 @@ export async function handleX402Quote(
       redirect: 'manual',
       signal: AbortSignal.timeout(input.timeout_ms ?? 15000),
     });
-    const quoteLimited = await readLimitedText(response, 64 * 1024);
-    const responseText = quoteLimited.text;
+    const quoteOutcome = await readBodyOutcome(response);
+    const responseText = quoteOutcome.kind === 'ok' ? quoteOutcome.text : '';
 
     const quoteIntro =
       `ℹ️ **No x402 Payment Required**\n\n` +
@@ -781,8 +811,8 @@ export async function handleX402Quote(
 
     // W1/F1: a withheld body (size or invalid UTF-8) is isError + the exact
     // placeholder on every status, including non-402. Do not drop the flag.
-    if (quoteLimited.withheld) {
-      const built = appendUntrustedBody(quoteIntro, responseText, 4000, { withheld: true });
+    if (quoteOutcome.kind !== 'ok' && quoteOutcome.kind !== 'bodyless') {
+      const built = appendUntrustedOutcome(quoteIntro, quoteOutcome, 4000, { paid: false });
       return { content: [textContent(built.text)], isError: true };
     }
 
@@ -844,8 +874,8 @@ export async function handleX402Quote(
         `you approve, and max_payment_eth set to the most you accept in whole units of that asset.\n`;
     }
     out += `\n📄 **402 Response Body**\n`;
-    const built = appendUntrustedBody(out, responseText, 4000, { withheld: quoteLimited.withheld });
-    return { content: [textContent(built.text)], ...(built.withheld ? { isError: true } : {}) };
+    const built = appendUntrustedOutcome(out, quoteOutcome, 4000, { paid: false });
+    return { content: [textContent(built.text)], ...(built.isError ? { isError: true } : {}) };
   } catch (error: unknown) {
     return { content: [textContent(formatError(error, 'x402_quote'))], isError: true };
   }

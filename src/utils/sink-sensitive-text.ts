@@ -44,6 +44,12 @@ const SENSITIVE_KEY_EXACT = new Set([
   'jwt',
   'sessionid',
   'otp',
+  'key',
+  'auth',
+  'signature',
+  'sig',
+  'session',
+  'pin',
 ])
 
 const SENSITIVE_KEY_SUFFIXES = ['password', 'passphrase', 'secret', 'privatekey', 'apikey', 'token'] as const

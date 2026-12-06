@@ -50,7 +50,7 @@ type Env = Record<string, string | undefined>
 
 const SECRET_ENV_NAME =
   /(KEY|TOKEN|SECRET|PASSWORD|AUTH|PAT|PASSPHRASE|MNEMONIC|SEED|SEED_PHRASE|CREDENTIALS)$/i
-const ALWAYS_SECRET_ENV = ['RPC_URL', 'AGENT_PRIVATE_KEY']
+const ALWAYS_SECRET_ENV = ['RPC_URL', 'AGENT_PRIVATE_KEY', 'X402_SESSION']
 const MIN_SECRET_LEN = 8
 const SECRET_QUERY_PARAM =
   /^(key|api[-_]?key|x-api-key|token|api[-_]?token|access[-_]?token|auth[-_]?token|refresh[-_]?token|session[-_]?token|id[-_]?token|bearer[-_]?token|client[-_]?secret|auth|secret|password|passwd|pwd|jwt|sessionid|otp|signature|sig|credentials)$/i

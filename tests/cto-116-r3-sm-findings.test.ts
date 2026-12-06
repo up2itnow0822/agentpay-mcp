@@ -58,6 +58,7 @@ import {
   _clearSafeTransportTestOverrides,
   createSafeTransport,
   readLimitedText,
+  readBodyOutcome,
 } from '../src/utils/safe-fetch.js'
 import {
   REDACTION_GUARD_ERROR_TEXT,
@@ -189,12 +190,11 @@ describe('Item 2: empty compressed null-body responses at a real socket, plus tr
     )
   })
 
-  it('truncated gzip body fails closed and withholds (transport, quote, pay)', async () => {
+  it('truncated gzip body fails closed as decode_failure (transport, quote, unpaid pay)', async () => {
     const path = '/truncated-gzip?s=200'
     const fetched = await transport()(urlFor(path), { method: 'GET' })
-    const limited = await readLimitedText(fetched)
-    expect(limited.withheld).toBe(true)
-    expect(limited.text).toBe(PH)
+    const outcome = await readBodyOutcome(fetched)
+    expect(outcome).toEqual({ kind: 'decode_failure', encoding: 'gzip' })
 
     const quote = await handleX402Quote({ url: urlFor(path), method: 'GET', timeout_ms: 3000 })
     expect(quote.isError).toBe(true)
@@ -202,10 +202,12 @@ describe('Item 2: empty compressed null-body responses at a real socket, plus tr
     expect(textOf(quote)).not.toContain(truncatedGzip.toString('latin1'))
     expect(zlibError(textOf(quote))).toBe(false)
 
+    // This mock does not fire onPaymentComplete, so the pay path is unpaid.
     const pay = await handleX402Pay({ url: urlFor(path) })
     expect(pay.isError).toBe(true)
     expect(textOf(pay)).toContain(PH)
     expect(zlibError(textOf(pay))).toBe(false)
+    expect(textOf(pay)).not.toMatch(/64 KiB or larger/)
   })
 })
 
