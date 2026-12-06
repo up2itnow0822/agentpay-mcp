@@ -212,7 +212,10 @@ export function jsonByteLengthCapped(value: unknown, limit: number): number | 'o
     for (let i = 0; i < s.length; i++) {
       const c = s.charCodeAt(i)
       let inc: number
+      // Real JSON.stringify sizes: \" \\ \b \f \n \r \t are 2 bytes;
+      // other controls are \u00XX (6). Solidus is not escaped (1 byte).
       if (c === 0x22 || c === 0x5c) inc = 2
+      else if (c === 0x08 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d) inc = 2
       else if (c < 0x20) inc = 6
       else if (c <= 0x7f) inc = 1
       else if (c <= 0x7ff) inc = 2

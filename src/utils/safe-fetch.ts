@@ -327,6 +327,23 @@ function decoderFor(encoding: string | undefined): NodeJS.ReadWriteStream | null
   }
 }
 
+function isContentDecodeError(error: unknown): boolean {
+  const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code ?? '') : ''
+  if (
+    code === 'Z_BUF_ERROR' ||
+    code === 'Z_DATA_ERROR' ||
+    code === 'Z_STREAM_ERROR' ||
+    code === 'ERR_BROTLI_DECOMPRESSION_FAILED' ||
+    code === 'ERR_PADDING'
+  ) {
+    return true
+  }
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /unexpected end|incorrect header check|invalid (?:compressed|block|distance|window|bit length)|brotli/i.test(
+    message
+  )
+}
+
 export const nodeHttpConnector: OutboundConnector = (url, init, pinned, limits) =>
   new Promise<Response>((resolve, reject) => {
     const isHttps = url.protocol === 'https:'
@@ -391,15 +408,20 @@ export const nodeHttpConnector: OutboundConnector = (url, init, pinned, limits) 
         reject(error)
         return
       }
-      if (decoder) {
+      const nullBody = NULL_BODY_STATUSES.has(status) || init.method?.toUpperCase() === 'HEAD'
+      // HEAD / 204 / 304 / … must not be piped through a content decoder: an
+      // empty body with Content-Encoding gzip/br/deflate otherwise becomes
+      // Z_BUF_ERROR and rejects a clean null-body response.
+      if (decoder && !nullBody) {
         // The cap counts decoded bytes, so a decompression bomb is bounded.
         res.on('error', (error) => (decoder as unknown as Readable).destroy(error))
         stream = res.pipe(decoder)
         responseHeaders.delete('content-encoding')
         responseHeaders.delete('content-length')
+      } else if (decoder && nullBody) {
+        ;(decoder as unknown as Readable).destroy()
       }
       const capped = capStream(stream, limits.maxResponseBytes)
-      const nullBody = NULL_BODY_STATUSES.has(status) || init.method?.toUpperCase() === 'HEAD'
       const safeStatus = status >= 200 && status <= 599 ? status : 502
       const finish = (response: Response) => {
         Object.defineProperty(response, 'url', { value: url.href })
@@ -427,6 +449,15 @@ export const nodeHttpConnector: OutboundConnector = (url, init, pinned, limits) 
             finish(response)
           } catch (error) {
             capped.destroy()
+            if (isContentDecodeError(error)) {
+              const response = new Response(null, {
+                status: safeStatus,
+                statusText: res.statusMessage ?? '',
+                headers: responseHeaders,
+              })
+              finish(response)
+              return
+            }
             reject(error)
           }
         })()
@@ -506,6 +537,14 @@ export async function readLimitedText(
       chunks.push(Buffer.from(value))
       bytes += value.byteLength
     }
+  } catch (error) {
+    // A truncated or invalid content-encoding must fail closed: withhold, do
+    // not throw Z_BUF_ERROR (or a partial decode) to the tool handler.
+    if (isContentDecodeError(error)) {
+      truncated = true
+      return { text: SCRUB_BUDGET_PLACEHOLDER, truncated: true, bytes: T, withheld: true }
+    }
+    throw error
   } finally {
     if (truncated) await reader.cancel().catch(() => undefined)
     reader.releaseLock()
