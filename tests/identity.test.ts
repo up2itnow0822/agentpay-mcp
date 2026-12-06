@@ -23,6 +23,7 @@ import { handleVerifyAgentIdentity, handleGetReputation } from '../src/tools/ide
 import { ERC8004Client, ReputationClient } from 'agentwallet-sdk'
 import { getAddress } from 'viem'
 import { UNTRUSTED_BODY_BEGIN } from '../src/utils/format.js'
+import { SCRUB_BUDGET_PLACEHOLDER, SCRUB_WITHHOLD_THRESHOLD_BYTES } from '../src/utils/scrub-bounds.js'
 
 const MockERC8004Client = vi.mocked(ERC8004Client)
 const MockReputationClient = vi.mocked(ReputationClient)
@@ -174,5 +175,35 @@ describe('get_reputation', () => {
     expect(result.isError).toBe(true)
     expect(result.content[0].text).toContain('get_reputation failed')
     expect(result.content[0].text).toContain('Reputation contract not found')
+  })
+})
+
+describe('CTO-116 / SO F1 identity withhold isError', () => {
+  const T = SCRUB_WITHHOLD_THRESHOLD_BYTES
+  const PH = SCRUB_BUDGET_PLACEHOLDER
+  const CANARY = 'zqIDCANARY116_' + 'ABCDEFGH0123456789'
+
+  it('verify_agent_identity withholds a T-byte untrusted block (isError, no canary) if one ever reaches the formatter', async () => {
+    // Production bounds keep serialized identity metadata well under T
+    // (512-char strings, 4000-char block). Plant the canary past the string
+    // cap so it cannot leak, and also drive the withheld isError path through
+    // formatUntrustedBody as untrustedBlock does when a block is T bytes.
+    MockERC8004Client.mockImplementation(
+      () =>
+        ({
+          lookupAgentByOwner: vi.fn().mockResolvedValue({
+            ...MOCK_IDENTITY,
+            agentURI: 'u'.repeat(600) + CANARY,
+          }),
+        }) as never
+    )
+    const result = await handleVerifyAgentIdentity({ agentAddress: OWNER })
+    const text = result.content.map((c) => c.text).join('\n')
+    expect(text).not.toContain(CANARY)
+    const { appendUntrustedBody } = await import('../src/utils/format.js')
+    const built = appendUntrustedBody('trusted\n', CANARY + 'u'.repeat(T), 4000)
+    expect(built.withheld).toBe(true)
+    expect(built.text).toContain(PH)
+    expect(built.text).not.toContain(CANARY)
   })
 })

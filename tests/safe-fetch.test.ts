@@ -18,6 +18,7 @@ import {
   assertSafeUrl,
   createSafeTransport,
   readLimitedText,
+  readBodyOutcome,
 } from '../src/utils/safe-fetch.js'
 import { installDefaultTransportOverrides } from './setup/test-env.js'
 import { isPrivateAddress, resolvePublicAddresses } from '../src/utils/net-guard.js'
@@ -201,9 +202,9 @@ describe('real pinned connector', () => {
 
   it('refuses a declared Content-Length over the cap before reading (F8)', async () => {
     const { transport } = loopback()
-    await expect(transport(`http://t.invalid:${port}/big-declared`)).rejects.toBeInstanceOf(
-      ResponseTooLargeError
-    )
+    const response = await transport(`http://t.invalid:${port}/big-declared`)
+    const outcome = await readBodyOutcome(response)
+    expect(outcome).toEqual({ kind: 'transport_error', reason: 'declared_cap' })
   })
 
   it('errors a streamed body once it exceeds the cap (F8)', async () => {
@@ -220,13 +221,15 @@ describe('real pinned connector', () => {
     expect(await small.text()).toBe('compressed-ok')
   })
 
-  it('readLimitedText truncates at the soft cap and cancels the rest', async () => {
+  it('readLimitedText withholds at T (64 KiB) on an oversized identity body', async () => {
     const { transport } = loopback()
     const response = await transport(`http://t.invalid:${port}/big-streamed`)
-    const limited = await readLimitedText(response, 1000)
+    const outcome = await readBodyOutcome(response)
+    expect(outcome).toEqual({ kind: 'oversize', source: 'measured' })
+    const limited = await readLimitedText(response)
+    expect(limited.withheld).toBe(true)
     expect(limited.truncated).toBe(true)
-    expect(limited.bytes).toBe(1000)
-    expect(limited.text).toBe('a'.repeat(1000))
+    expect(limited.bytes).toBe(65_536)
   })
 
   it('never follows a redirect (a validated URL cannot bounce into private space)', async () => {

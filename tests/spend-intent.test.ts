@@ -947,3 +947,30 @@ describe('withKeyedLock', () => {
     expect(order.indexOf('b1')).toBeLessThan(order.indexOf('a1-end'))
   })
 })
+
+describe('D1-b: tombstone refusal text names the cause', () => {
+  it('keyed eviction says use a new key; keyless durable eviction says retry without an idempotencyKey', async () => {
+    await withSpendIntent('send_token#invoice-d1b', async () => '0xkeyed', { durable: true, fingerprint: 'fp-d1b-keyed' })
+    // Force eviction of the durable entry by filling the cache past the cap.
+    for (let i = 0; i < SPEND_INTENT_MAX_DURABLE; i++) {
+      await withSpendIntent(`durable#d1b-${i}`, async () => `0x${i}`, { durable: true })
+    }
+    await expect(
+      withSpendIntent('send_token#invoice-d1b', async () => '0xagain', { durable: true, fingerprint: 'fp-d1b-keyed' }),
+    ).rejects.toThrow(/use a new key/)
+
+    _resetSpendIntentStore()
+    // Keyless identity is the fingerprint (no tool#idempotencyKey).
+    await withSpendIntent('x402_pay:d1b-keyless-fp', async () => '0xkeyless', { durable: true, fingerprint: 'x402_pay:d1b-keyless-fp' })
+    for (let i = 0; i < SPEND_INTENT_MAX_DURABLE; i++) {
+      await withSpendIntent(`durable#d1b-kless-${i}`, async () => `0xk${i}`, { durable: true })
+    }
+    await expect(
+      withSpendIntent('x402_pay:d1b-keyless-fp', async () => '0xagain', {
+        durable: true,
+        fingerprint: 'x402_pay:d1b-keyless-fp',
+      }),
+    ).rejects.toThrow(/retry without an idempotencyKey/)
+  })
+})
+

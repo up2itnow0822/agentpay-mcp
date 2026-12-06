@@ -9,11 +9,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — 5.0.x
 
+### Breaking
+- Untrusted response bodies of 64 KiB (65536 UTF-8 bytes) or more are
+  withheld. The tool result is `isError` with the existing redaction-guard
+  placeholder (`Result withheld by redaction guard. Check status before
+  retrying; a payment may have executed. Do not retry.`). There is no
+  scrub attempt, and no raw, partial, or prefix text is returned. Size is
+  measured in UTF-8 bytes on the total serialized response, before any
+  scrub, and is a pinned constant (not configurable, and not raisable by assigning
+  to the exported copy). After a payment, the result is still `isError`:
+  the existing sanitized settlement narration (amount, recipient,
+  transaction hash), then exactly one fixed sentence (`Payment settled.
+  The response body was 64 KiB or larger and was withheld; it cannot be
+  retrieved through agentpay-mcp. Do not pay again.`), then the exact
+  placeholder. A withhold is non-retryable and does not re-sign; the
+  payment record is kept. Bodies smaller than 64 KiB are still scrubbed by the single
+  redacting output sink. See `docs/adr/0001-withhold-untrusted-bodies-at-64kib.md`.
+- After a payment, a content-encoding failure, stall, or transport error
+  locks the host and payee instead of withholding (W3 split in
+  `docs/adr/ADR-agentpay-mcp-response-bounds.md`). Invalid UTF-8 and lone
+  surrogates still withhold and settle, with a neutral sentence; the
+  "64 KiB or larger" sentence is used only for paid oversize.
+
+
 ### Security
+- **SEC-20261105-02:** Single redacting output sink (`src/utils/sink.ts`). MCP tool
+  results, `formatError` / `formatUntrustedBody`, CLI/operator stderr, and stdio
+  console output pass through `safeText` / `toolText` before leaving the process.
+  Tool dispatch is wrapped in `guardToolCall`; examples vendor the same redact core.
+  Untrusted bodies of 64 KiB or more are withheld as in Breaking above (isError,
+  exact placeholder, no scrub).
+  Proved by `tests/output-sink.test.ts`, `tests/redact.test.ts`, `tests/tool-guard.test.ts`,
+  `tests/stdio-protocol-mode.test.ts`, and the withhold-on-size rows in
+  `tests/sink-so-round4.test.ts`.
+- The R7 1 MiB bound is measured as the median of 5 timed runs after two
+  warm-ups, against a 500 ms median bar and a 750 ms per-run cap, with a
+  same-run ratio cap of 50 (D1-d). This is a one-time measurement-design
+  change and is **not a precedent** for loosening or re-measuring other
+  timing bars (M10).
 - Temporary npm override pins `ws` to `8.23.1` (GHSA-37g9-w4hg-h9qr) while
   `viem` stays exactly `2.57.4`. The real fix is: `agentwallet-sdk` ships
   `viem >= 2.58.10`, then agentpay-mcp bumps `agentwallet-sdk` and drops this
   override (8.0.0 queue; https://github.com/up2itnow0822/agentpay-mcp/issues/114).
+
+---
 
 ## [5.0.0] - 2026-10-25
 

@@ -6,6 +6,16 @@ import { randomBytes } from 'node:crypto';
 import type { Address, Hash } from 'viem';
 import { formatEther, formatUnits } from 'viem';
 import { z } from 'zod';
+import { PRE_SCRUB_CUT_MARKER, enforceWithholdOnSize, SCRUB_BUDGET_PLACEHOLDER } from './scrub-bounds.js';
+import {
+  PAID_UNRENDERABLE_SENTENCE,
+  UNPROVEN_COMPLETENESS_SENTENCE,
+  type BodyOutcome,
+} from './response-bounds.js'
+
+import { REDACTION_GUARD_ERROR_TEXT } from './tool-guard.js';
+import { safeErrorText, safeText, ScrubBudgetExceededError, toolText } from './sink.js';
+export { redactSecrets } from './sink.js';
 
 // ─── ETH / token formatting ────────────────────────────────────────────────
 
@@ -136,7 +146,7 @@ export function explorerAddressUrl(address: Address, chainId: number): string {
  * Create a standard MCP text content block.
  */
 export function textContent(text: string): { type: 'text'; text: string } {
-  return { type: 'text' as const, text };
+  return toolText(text);
 }
 
 /**
@@ -171,7 +181,8 @@ export function textContent(text: string): { type: 'text'; text: string } {
  * literals and closes the gap for anyone who forgets.
  */
 export function formatError(error: unknown, context: string): string {
-  const msg = error instanceof Error ? error.message : coerceToText(error);
+  const msg = safeErrorText(error instanceof Error ? error.message : coerceToText(error));
+  if (msg === REDACTION_GUARD_ERROR_TEXT) return REDACTION_GUARD_ERROR_TEXT;
   return (
     `❌ ${sanitizeUntrustedInline(context, MAX_ERROR_CONTEXT_LEN)} failed. ` +
     `AgentPay did not complete the operation.\n` +
@@ -564,10 +575,138 @@ export function describeFinalUrl(
  *      (see redactDelimiters), but that pass is cosmetic; the nonce is the
  *      guarantee.
  */
+
+/** Exact paid-path sentence after trusted settlement narration (SO F1). */
+export const PAID_BODY_WITHHELD_SENTENCE =
+  'Payment settled. The response body was 64 KiB or larger and was withheld; it cannot be retrieved through agentpay-mcp. Do not pay again.'
+
+export function isWithheldUntrustedText(text: string): boolean {
+  return text === SCRUB_BUDGET_PLACEHOLDER || text === REDACTION_GUARD_ERROR_TEXT
+}
+
+/**
+ * Append a formatted untrusted body, or (when withheld) the fixed paid sentence
+ * if settled, then the exact placeholder. Callers must surface `withheld` as isError.
+ */
+export function appendUntrustedBody(
+  trusted: string,
+  body: string,
+  maxLen: number,
+  opts?: { paid?: boolean; withheld?: boolean },
+): { text: string; withheld: boolean } {
+  if (opts?.withheld || isWithheldUntrustedText(body)) {
+    const head = trusted.endsWith('\n') ? trusted : trusted + '\n'
+    const paid = opts?.paid ? PAID_BODY_WITHHELD_SENTENCE + '\n' : ''
+    return { text: head + paid + SCRUB_BUDGET_PLACEHOLDER, withheld: true }
+  }
+  const formatted = formatUntrustedBody(body, maxLen)
+  if (isWithheldUntrustedText(formatted)) {
+    return appendUntrustedBody(trusted, formatted, maxLen, { ...opts, withheld: true })
+  }
+  return { text: trusted + formatted, withheld: false }
+}
+
+
+
+/**
+ * D2: map a typed body outcome onto the tool text. Lock-class outcomes are
+ * flagged so the paid path throws BodyReadError rather than settling.
+ */
+export function appendUntrustedOutcome(
+  trusted: string,
+  outcome: BodyOutcome,
+  maxLen: number,
+  opts: { paid: boolean },
+): {
+  text: string
+  isError: boolean
+  withheld: boolean
+  durableWithhold: boolean
+  lock: boolean
+} {
+  const head = trusted.endsWith('\n') || trusted.length === 0 ? trusted : trusted + '\n'
+  switch (outcome.kind) {
+    case 'ok': {
+      let prefix = trusted
+      if (opts.paid && outcome.completeness === 'unproven') {
+        prefix = head + UNPROVEN_COMPLETENESS_SENTENCE + '\n'
+      }
+      const formatted = formatUntrustedBody(outcome.text, maxLen)
+      if (isWithheldUntrustedText(formatted)) {
+        return appendUntrustedOutcome(trusted, { kind: 'unrenderable', reason: 'invalid_utf8' }, maxLen, opts)
+      }
+      return { text: prefix + formatted, isError: false, withheld: false, durableWithhold: false, lock: false }
+    }
+    case 'bodyless':
+      return {
+        text: head + '(no response body)\n',
+        isError: false,
+        withheld: false,
+        durableWithhold: false,
+        lock: false,
+      }
+    case 'oversize': {
+      const paid = opts.paid ? PAID_BODY_WITHHELD_SENTENCE + '\n' : ''
+      return {
+        text: head + paid + SCRUB_BUDGET_PLACEHOLDER,
+        isError: true,
+        withheld: true,
+        durableWithhold: true,
+        lock: false,
+      }
+    }
+    case 'unrenderable': {
+      const paid = opts.paid ? PAID_UNRENDERABLE_SENTENCE + '\n' : ''
+      return {
+        text: head + paid + SCRUB_BUDGET_PLACEHOLDER,
+        isError: true,
+        withheld: true,
+        durableWithhold: true,
+        lock: false,
+      }
+    }
+    case 'decode_failure':
+    case 'stall':
+    case 'transport_error':
+      return {
+        text: head + SCRUB_BUDGET_PLACEHOLDER,
+        isError: true,
+        withheld: true,
+        durableWithhold: false,
+        lock: true,
+      }
+    default: {
+      const _x: never = outcome
+      void _x
+      return {
+        text: head + SCRUB_BUDGET_PLACEHOLDER,
+        isError: true,
+        withheld: true,
+        durableWithhold: false,
+        lock: true,
+      }
+    }
+  }
+}
+
 export function formatUntrustedBody(body: string, maxLen: number): string {
+  const gated = enforceWithholdOnSize(body)
+  if (typeof gated === 'string') return gated === SCRUB_BUDGET_PLACEHOLDER ? REDACTION_GUARD_ERROR_TEXT : gated
   const nonce = markerNonce();
-  const truncated =
-    body.length > maxLen ? body.slice(0, maxLen) + '\n\n... [response truncated]' : body;
+  let redacted: string
+  try {
+    redacted = safeText(gated.proceed)
+  } catch (e) {
+    if (e instanceof ScrubBudgetExceededError) return REDACTION_GUARD_ERROR_TEXT
+    else throw e
+  }
+  if (redacted === REDACTION_GUARD_ERROR_TEXT) return REDACTION_GUARD_ERROR_TEXT
+  const hadPreScrubCut = redacted.includes(PRE_SCRUB_CUT_MARKER)
+  let truncated =
+    redacted.length > maxLen ? redacted.slice(0, maxLen) + '\n\n... [response truncated]' : redacted
+  if (hadPreScrubCut && !truncated.includes(PRE_SCRUB_CUT_MARKER)) {
+    truncated += PRE_SCRUB_CUT_MARKER
+  }
 
   // Never grows the body: forged delimiters and over-long backtick runs are
   // both replaced by strictly shorter text.

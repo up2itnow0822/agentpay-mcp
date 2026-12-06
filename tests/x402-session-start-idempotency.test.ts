@@ -48,6 +48,7 @@ import { _clearAllSessions } from '../src/session/manager.js'
 import { _resetSpendIntentStore, _spendIntentStoreSizes } from '../src/utils/spend-intent.js'
 import { _setSafeTransportTestOverrides } from '../src/utils/safe-fetch.js'
 import { install402ProbeConnector } from './helpers/x402-harness.js'
+import { SCRUB_BUDGET_PLACEHOLDER, SCRUB_WITHHOLD_THRESHOLD_BYTES } from '../src/utils/scrub-bounds.js'
 
 const mockCreate = vi.mocked(createX402Client)
 const ENDPOINT = 'https://api.example.com/v1'
@@ -273,5 +274,33 @@ describe('x402_quote', () => {
   it('refuses unsafe destinations like the paid tools', async () => {
     const result = await handleX402Quote({ url: 'https://169.254.169.254/', method: 'GET', timeout_ms: 5000 })
     expect(result.isError).toBe(true)
+  })
+})
+
+describe('CTO-116 / SO F1 x402_quote withhold isError', () => {
+  const T = SCRUB_WITHHOLD_THRESHOLD_BYTES
+  const PH = SCRUB_BUDGET_PLACEHOLDER
+  const CANARY = 'zqQUOTECANARY116_' + 'ABCDEFGH0123456789'
+
+  it.each([
+    ['T-1', T - 1],
+    ['T', T],
+    ['T+1', T + 1],
+    ['200KB', 200 * 1024],
+  ] as const)('x402_quote 402 body %s', async (_label, n) => {
+    const body = CANARY + 'x'.repeat(Math.max(0, n - CANARY.length))
+    _setSafeTransportTestOverrides({
+      resolver: async () => [{ address: '93.184.215.14', family: 4 }],
+      connector: async () => new Response(body, { status: 402, headers: { 'content-type': 'text/plain' } }),
+    })
+    const result = await handleX402Quote({ url: 'https://api.example.com/premium', method: 'GET', timeout_ms: 5000 })
+    const text = result.content[0]!.text
+    if (n < T) {
+      expect(result.isError).toBeFalsy()
+    } else {
+      expect(result.isError).toBe(true)
+      expect(text).toContain(PH)
+      expect(text).not.toContain(CANARY)
+    }
   })
 })

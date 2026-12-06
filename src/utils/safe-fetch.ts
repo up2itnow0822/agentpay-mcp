@@ -37,8 +37,6 @@
 import http from 'node:http'
 import https from 'node:https'
 import { isIP, type LookupFunction } from 'node:net'
-import { Readable } from 'node:stream'
-import zlib from 'node:zlib'
 import {
   hasEmptyLabel,
   hostAllowlistFromEnv,
@@ -51,6 +49,22 @@ import {
   type HostResolver,
   type PinnedAddress,
 } from './net-guard.js'
+
+import { SCRUB_BUDGET_PLACEHOLDER, getWithholdThresholdBytes } from './scrub-bounds.js'
+import {
+  BODY_OUTCOME_PENDING,
+  BodyReadError,
+  attachOutcome,
+  boundedWebStream,
+  isBodylessStatus,
+  peekAttachedOutcome,
+  readBodyOutcome,
+  readRemoteBody,
+  type BodyOutcome,
+} from './response-bounds.js'
+
+export { BodyReadError, readBodyOutcome } from './response-bounds.js'
+export type { BodyOutcome } from './response-bounds.js'
 
 export { UnsafeDestinationError } from './net-guard.js'
 
@@ -213,14 +227,6 @@ export function createSafeTransport(options: SafeTransportOptions = {}): Outboun
 
 // ─── Node http(s) connector (production) ───────────────────────────────────
 
-const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304])
-
-/**
- * Headers a caller may never set. Authority (`host`) is derived only from the
- * validated URL: a caller Host would re-route the request at a shared ingress
- * (with the session's bearer headers) and, in Node, also steer TLS SNI.
- * Hop-by-hop and framing headers are owned by this connector.
- */
 const CONNECTOR_OWNED_HEADERS = new Set([
   'host',
   'connection',
@@ -281,51 +287,11 @@ function pinnedLookup(pinned: PinnedAddress[]): LookupFunction {
   }) as LookupFunction
 }
 
-/** Count bytes through a stream and fail once the cap is exceeded. */
-function capStream(source: NodeJS.ReadableStream, limit: number): Readable {
-  let seen = 0
-  const capped = new Readable({ read() {} })
-  source.on('data', (chunk: Buffer) => {
-    seen += chunk.length
-    if (seen > limit) {
-      capped.destroy(new ResponseTooLargeError(limit))
-      ;(source as Readable).destroy?.()
-      return
-    }
-    capped.push(chunk)
-  })
-  source.on('end', () => capped.push(null))
-  source.on('error', (error: Error) => capped.destroy(error))
-  capped.on('close', () => (source as Readable).destroy?.())
-  return capped
-}
-
-function decoderFor(encoding: string | undefined): NodeJS.ReadWriteStream | null {
-  switch ((encoding ?? '').trim().toLowerCase()) {
-    case '':
-    case 'identity':
-      return null
-    case 'gzip':
-    case 'x-gzip':
-      return zlib.createGunzip()
-    case 'deflate':
-      return zlib.createInflate()
-    case 'br':
-      return zlib.createBrotliDecompress()
-    default:
-      throw new TypeError(`unsupported content-encoding "${encoding}"`)
-  }
-}
-
 export const nodeHttpConnector: OutboundConnector = (url, init, pinned, limits) =>
   new Promise<Response>((resolve, reject) => {
     const isHttps = url.protocol === 'https:'
     const headers = headersToNode(init.headers)
-    // Authority comes from the validated URL only (url.host keeps a non-default
-    // port and IPv6 brackets).
     headers['host'] = url.host
-    // Never let a caller header switch on compression we would then have to
-    // buffer; decoded bytes are capped either way.
     headers['accept-encoding'] = 'identity'
     const bareHost = url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname
     let body: Buffer | undefined
@@ -340,8 +306,6 @@ export const nodeHttpConnector: OutboundConnector = (url, init, pinned, limits) 
     const requestOptions: https.RequestOptions = {
       protocol: url.protocol,
       hostname: bareHost,
-      // SNI and certificate checks bind to the validated name, never to a
-      // header. (No SNI for IP literals — TLS forbids it.)
       ...(isHttps && isIP(bareHost) === 0 ? { servername: bareHost.replace(/\.+$/, '') } : {}),
       port: url.port || (isHttps ? 443 : 80),
       path: `${url.pathname}${url.search}`,
@@ -351,17 +315,25 @@ export const nodeHttpConnector: OutboundConnector = (url, init, pinned, limits) 
       lookup: pinnedLookup(pinned),
       signal: init.signal ?? undefined,
     }
+
+    let settled = false
+    const finish = (response: Response) => {
+      if (settled) return
+      settled = true
+      Object.defineProperty(response, 'url', { value: url.href })
+      resolve(response)
+    }
+    const fail = (error: unknown) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
+
     const request = (isHttps ? https : http).request(requestOptions, (res) => {
       const status = res.statusCode ?? 0
       if (status >= 300 && status < 400 && init.redirect === 'error') {
         res.destroy()
-        reject(new TypeError('fetch failed: redirect mode is set to "error"'))
-        return
-      }
-      const declared = Number(res.headers['content-length'])
-      if (Number.isFinite(declared) && declared > limits.maxResponseBytes) {
-        res.destroy()
-        reject(new ResponseTooLargeError(limits.maxResponseBytes))
+        fail(new TypeError('fetch failed: redirect mode is set to "error"'))
         return
       }
       const responseHeaders = new Headers()
@@ -372,94 +344,117 @@ export const nodeHttpConnector: OutboundConnector = (url, init, pinned, limits) 
           // Drop a header value Headers refuses rather than failing the call.
         }
       }
-      let stream: NodeJS.ReadableStream = res
-      let decoder: NodeJS.ReadWriteStream | null
+      const method = (init.method ?? 'GET').toUpperCase()
+      const outcomePromise = readRemoteBody({
+        res,
+        method,
+        signal: init.signal ?? undefined,
+        maxWireBytes: limits.maxResponseBytes,
+      })
+      // Safe status: WHATWG Response rejects 1xx and some odd codes.
+      const safeStatus = status >= 200 && status <= 599 ? status : 502
+      const bodyless = isBodylessStatus(method, status)
       try {
-        decoder = decoderFor(res.headers['content-encoding'] as string | undefined)
-      } catch (error) {
-        res.destroy()
-        reject(error)
-        return
-      }
-      if (decoder) {
-        // The cap counts decoded bytes, so a decompression bomb is bounded.
-        res.on('error', (error) => (decoder as unknown as Readable).destroy(error))
-        stream = res.pipe(decoder)
-        responseHeaders.delete('content-encoding')
-        responseHeaders.delete('content-length')
-      }
-      const capped = capStream(stream, limits.maxResponseBytes)
-      const nullBody = NULL_BODY_STATUSES.has(status) || init.method?.toUpperCase() === 'HEAD'
-      if (nullBody) capped.destroy()
-      let response: Response
-      try {
-        response = new Response(
-          nullBody ? null : (Readable.toWeb(capped) as unknown as ReadableStream<Uint8Array>),
-          {
-            status: status >= 200 && status <= 599 ? status : 502,
+        if (bodyless) {
+          const response = new Response(null, {
+            status: safeStatus,
             statusText: res.statusMessage ?? '',
             headers: responseHeaders,
-          }
-        )
+          })
+          const pending = outcomePromise.then((outcome) => attachOutcome(response, outcome))
+          Object.defineProperty(response, BODY_OUTCOME_PENDING, { value: pending.then(() => peekAttachedOutcome(response)!) })
+          finish(response)
+          return
+        }
+        const stream = boundedWebStream(outcomePromise)
+        const response = new Response(stream, {
+          status: safeStatus,
+          statusText: res.statusMessage ?? '',
+          headers: responseHeaders,
+        })
+        Object.defineProperty(response, BODY_OUTCOME_PENDING, { value: outcomePromise })
+        finish(response)
       } catch (error) {
-        capped.destroy()
-        reject(error)
-        return
+        res.destroy()
+        fail(error)
       }
-      Object.defineProperty(response, 'url', { value: url.href })
-      resolve(response)
     })
-    request.on('error', reject)
+
+    // C-13: the connector settles on every request ending.
+    request.on('upgrade', (_res, socket) => {
+      socket.destroy()
+      const response = attachOutcome(
+        new Response(null, { status: 502, statusText: 'Switching Protocols' }),
+        { kind: 'transport_error', reason: 'parse' },
+      )
+      finish(response)
+    })
+    request.on('close', () => {
+      if (settled) return
+      const response = attachOutcome(
+        new Response(null, { status: 502, statusText: 'Connection Closed' }),
+        { kind: 'transport_error', reason: 'reset' },
+      )
+      finish(response)
+    })
+    request.on('error', (error: Error) => {
+      if (settled) return
+      const aborted =
+        error.name === 'AbortError' ||
+        (init.signal?.aborted ?? false) ||
+        /aborted|abort/i.test(error.message)
+      const response = attachOutcome(
+        new Response(null, { status: 502, statusText: aborted ? 'Aborted' : 'Transport Error' }),
+        aborted ? { kind: 'stall' } : { kind: 'transport_error', reason: 'reset' },
+      )
+      finish(response)
+    })
     if (body !== undefined) request.write(body)
     request.end()
   })
-
-// ─── Bounded body reader ───────────────────────────────────────────────────
 
 export interface LimitedText {
   text: string
   truncated: boolean
   bytes: number
+  /** Present and true when the body was withheld (size or invalid UTF-8). */
+  withheld?: true
+  /** Typed bounds outcome, when the response went through the production connector. */
+  outcome?: BodyOutcome
 }
 
 /**
- * Read at most `maxBytes` of a response body as UTF-8 and cancel the rest.
- *
- * Used for every body rendered into a tool result, so display size never
- * depends on what the remote chose to send. A stream error (including the
- * transport's hard cap) propagates to the caller, which classifies it as a
- * pre- or post-settlement failure exactly as before.
+ * Classify a safe-transport Response into a LimitedText view.
+ * Production tool handlers should prefer `readBodyOutcome` and the D2 table.
  */
 export async function readLimitedText(
   response: Response,
-  maxBytes: number = MAX_DISPLAY_BODY_BYTES
+  _maxBytes: number = MAX_DISPLAY_BODY_BYTES,
 ): Promise<LimitedText> {
-  if (!response.body) return { text: '', truncated: false, bytes: 0 }
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder('utf-8')
-  let text = ''
-  let bytes = 0
-  let truncated = false
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      const remaining = maxBytes - bytes
-      if (value.byteLength > remaining) {
-        if (remaining > 0) text += decoder.decode(value.subarray(0, remaining), { stream: true })
-        bytes += Math.max(remaining, 0)
-        truncated = true
-        break
-      }
-      bytes += value.byteLength
-      text += decoder.decode(value, { stream: true })
+  const T = getWithholdThresholdBytes()
+  const outcome = await readBodyOutcome(response)
+  switch (outcome.kind) {
+    case 'ok':
+      return { text: outcome.text, truncated: false, bytes: outcome.bytes, outcome }
+    case 'bodyless':
+      return { text: '', truncated: false, bytes: 0, outcome }
+    case 'oversize':
+    case 'unrenderable':
+      return { text: SCRUB_BUDGET_PLACEHOLDER, truncated: true, bytes: T, withheld: true, outcome }
+    case 'decode_failure':
+    case 'stall':
+    case 'transport_error':
+      throw new BodyReadError(outcome, paidLockCauseSafe(outcome))
+    default: {
+      const _exhaustive: never = outcome
+      throw new Error(`unhandled BodyOutcome ${JSON.stringify(_exhaustive)}`)
     }
-    text += decoder.decode()
-  } finally {
-    if (truncated) {
-      await reader.cancel().catch(() => undefined)
-    }
-    reader.releaseLock()
   }
-  return { text, truncated, bytes }
+}
+
+function paidLockCauseSafe(outcome: BodyOutcome): string {
+  if (outcome.kind === 'decode_failure') return `The paid response body could not be decoded (${outcome.encoding}).`
+  if (outcome.kind === 'stall') return 'The paid response body stalled before completion.'
+  if (outcome.kind === 'transport_error') return `The paid response body was not delivered (${outcome.reason}).`
+  return 'The paid response body was not delivered.'
 }

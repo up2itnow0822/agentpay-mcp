@@ -14,12 +14,15 @@
  *   implementing x402 V2 can independently verify.
  */
 
+import { safeErrorText } from '../utils/sink.js';
 import { z } from 'zod';
 import { getWallet, getConfig } from '../utils/client.js';
 import {
   textContent,
   formatError,
   formatUntrustedBody,
+  appendUntrustedBody,
+  appendUntrustedOutcome,
   sanitizeUntrustedInline,
   sanitizeUntrustedUrl,
   describeFinalUrl,
@@ -29,7 +32,8 @@ import {
 } from '../utils/format.js';
 import { createAgentPayX402Client } from '../utils/x402-client.js';
 import { fetchWithSessionCredentials } from '../utils/session-fetch.js';
-import { assertSafeUrl, createSafeTransport, readLimitedText } from '../utils/safe-fetch.js';
+import { assertSafeUrl, createSafeTransport, readBodyOutcome } from '../utils/safe-fetch.js';
+import { BodyReadError, paidLockCause } from '../utils/response-bounds.js';
 import { assertPaymentCap, assertPayableX402Recipient } from '../utils/payment-cap.js';
 import {
   DefiniteSpendFailure,
@@ -265,7 +269,7 @@ export async function handleX402SessionStart(
       out += `  TX Hash:   ${sanitizeUntrustedInline(error.txHash, 80)}\n`;
       const cause = error.cause instanceof Error ? error.cause.message : undefined;
       if (cause) {
-        out += '\nFollow-up error:\n' + formatUntrustedBody(cause, 4000);
+        out += '\nFollow-up error:\n' + formatUntrustedBody(safeErrorText(cause), 4000);
       }
       return { content: [textContent(out)], isError: true };
     }
@@ -396,19 +400,25 @@ async function startPaidSession(
   };
 
   let response: Response;
-  let responseText: string;
+  let startOutcome: import('../utils/response-bounds.js').BodyOutcome;
   try {
     const result = await runClassifiedSpend(
       wallet.walletClient,
       async () => {
         const next = await paidClient.client.fetch(input.endpoint, requestInit);
-        const { text } = await readLimitedText(next);
-        return { next, text };
+        const outcome = await readBodyOutcome(next);
+        if (
+          paymentMade &&
+          (outcome.kind === 'decode_failure' || outcome.kind === 'stall' || outcome.kind === 'transport_error')
+        ) {
+          throw new BodyReadError(outcome, paidLockCause(outcome));
+        }
+        return { next, outcome };
       },
       { lockAfterBroadcast: true }
     );
     response = result.next;
-    responseText = result.text;
+    startOutcome = result.outcome;
   } catch (error: unknown) {
     if (paymentMade) {
       return postSettlement(error);
@@ -441,26 +451,27 @@ async function startPaidSession(
             `HTTP 402, but no payment was completed. A 402 without a completed payment ` +
             `is not treated as a free endpoint.\n\n` +
             `📄 **402 Response Body**\n` +
-            formatUntrustedBody(responseText, 4000)
+            appendUntrustedOutcome('', startOutcome, 4000, { paid: false }).text
           ),
         ],
         isError: true,
       };
     }
-    return {
-      content: [
-        textContent(
-          `ℹ️ **No Payment Required**\n\n` +
-          `  Endpoint: ${sanitizeUntrustedUrl(input.endpoint)}\n` +
-          describeFinalUrl(input.endpoint, response) +
-          `  Status:   ${formatHttpStatus(response.status)}\n\n` +
-          `No x402 payment was needed. The endpoint responded without requiring payment.\n` +
-          `You do not need a session token — use x402_pay directly for free endpoints.\n\n` +
-          `📄 **Response Body**\n` +
-          formatUntrustedBody(responseText, 4000)
-        ),
-      ],
-    };
+    {
+      const unpaidHead =
+        `ℹ️ **No Payment Required**\n\n` +
+        `  Endpoint: ${sanitizeUntrustedUrl(input.endpoint)}\n` +
+        describeFinalUrl(input.endpoint, response) +
+        `  Status:   ${formatHttpStatus(response.status)}\n\n` +
+        `No x402 payment was needed. The endpoint responded without requiring payment.\n` +
+        `You do not need a session token — use x402_pay directly for free endpoints.\n\n` +
+        `📄 **Response Body**\n`;
+      const unpaid = appendUntrustedOutcome(unpaidHead, startOutcome, 4000, { paid: false });
+      return {
+        content: [textContent(unpaid.text)],
+        ...(unpaid.isError ? { isError: true } : {}),
+      };
+    }
   }
 
   // ── Everything below runs after settlement: any failure locks the intent.
@@ -509,9 +520,8 @@ async function startPaidSession(
   out += `  requests to ${sanitizeUntrustedUrl(input.endpoint)} — no further payments will be made during this session.\n`;
   out += `  Check session status with \`x402_session_status\`.\n\n`;
   out += `📄 **Initial Response** (${response.status})\n`;
-  out += formatUntrustedBody(responseText, 4000);
-
-  return { content: [textContent(out)] };
+  const started = appendUntrustedOutcome(out, startOutcome, 4000, { paid: true });
+  return { content: [textContent(started.text)], ...(started.isError ? { isError: true } : {}) };
 }
 
 // ─── x402_session_fetch ────────────────────────────────────────────────────
@@ -682,7 +692,8 @@ export async function handleX402SessionFetch(
       endpoint: session.endpoint,
       scope: session.scope,
     }, createSafeTransport());
-    const { text: responseText } = await readLimitedText(response);
+    const fetchOutcome = await readBodyOutcome(response);
+    const responseText = fetchOutcome.kind === 'ok' ? fetchOutcome.text : '';
 
     // Record the call in the session
     recordSessionCall(input.session_id);
@@ -703,7 +714,7 @@ export async function handleX402SessionFetch(
             `  • Use x402_pay for a one-time payment to this URL\n` +
             `  • Contact the API provider about x402 V2 session support\n\n` +
             `📄 **Response Body**\n` +
-            formatUntrustedBody(responseText, 2000)
+            appendUntrustedOutcome('', fetchOutcome, 2000, { paid: false }).text
           ),
         ],
         isError: true,
@@ -723,9 +734,8 @@ export async function handleX402SessionFetch(
     out += `  Session TTL: ${Math.ceil(ttlRemaining / 60)}m remaining\n`;
     out += `  💰 No payment — session token used\n\n`;
     out += `📄 **Response Body**\n`;
-    out += formatUntrustedBody(responseText, 8000);
-
-    return { content: [textContent(out)] };
+    const fetched = appendUntrustedOutcome(out, fetchOutcome, 8000, { paid: false });
+    return { content: [textContent(fetched.text)], ...(fetched.isError ? { isError: true } : {}) };
   } catch (error: unknown) {
     if (error instanceof Error && error.name === 'AbortError') {
       return {
