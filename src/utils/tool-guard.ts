@@ -6,7 +6,6 @@ import { formatError, sanitizeUntrustedInline } from './format.js'
 import {
   REDACTION_GUARD_ERROR_TEXT,
   TEXT_OUTPUT_MAX_BYTES,
-  enforceWithholdOnSize,
   getWithholdThresholdBytes,
   jsonByteLengthCapped,
 } from './scrub-bounds.js'
@@ -54,7 +53,9 @@ function readTextBlock(block: unknown): string {
 export function redactToolResult(result: unknown): ToolResult {
   const sized = jsonByteLengthCapped(result, getWithholdThresholdBytes())
   if (sized === 'overflow') {
-    bounds.setLastScrubInvoked(false)
+    // MIN-2: same size-withhold choke point as enforceWithholdOnSize,
+    // without allocating a T-byte dummy string.
+    bounds.noteSizeWithhold()
     return withholdToolResult('scrub-budget')
   }
   try {
@@ -67,37 +68,35 @@ export function redactToolResult(result: unknown): ToolResult {
   const contentIn = raw.content
   if (!Array.isArray(contentIn)) return withholdToolResult('content')
 
-  let incomingBytes = 0
-  for (const block of contentIn) {
-    if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text') {
-      try {
-        incomingBytes += Buffer.byteLength(readTextBlock(block), 'utf8')
-      } catch {
-        return withholdToolResult('text')
-      }
-    }
-  }
-  if (incomingBytes >= getWithholdThresholdBytes()) {
-    bounds.setLastScrubInvoked(false)
-    void enforceWithholdOnSize('x'.repeat(getWithholdThresholdBytes()))
-    return withholdToolResult('scrub-budget')
-  }
-  const textBlocks: Array<{ type: 'text'; text: string }> = []
+  // MIN-1: snapshot each text block once (getter/toJSON TOCTOU).
+  const snapshots: string[] = []
   for (const block of contentIn) {
     if (!block || typeof block !== 'object') return withholdToolResult('block')
     const record = block as Record<string, unknown>
     if (record.type !== 'text') continue
-    let text: string
     try {
-      text = readTextBlock(block)
+      snapshots.push(readTextBlock(block))
     } catch {
       return withholdToolResult('text')
     }
-    if (new TextEncoder().encode(text).length > TEXT_OUTPUT_MAX_BYTES) {
+  }
+  let incomingBytes = 0
+  for (const text of snapshots) {
+    incomingBytes += Buffer.byteLength(text, 'utf8')
+  }
+  if (incomingBytes >= getWithholdThresholdBytes()) {
+    // Same size-withhold choke point as enforceWithholdOnSize (W1 canary).
+    bounds.noteSizeWithhold()
+    return withholdToolResult('scrub-budget')
+  }
+  const textBlocks: Array<{ type: 'text'; text: string }> = []
+  for (const snapshot of snapshots) {
+    if (new TextEncoder().encode(snapshot).length > TEXT_OUTPUT_MAX_BYTES) {
       return withholdToolResult('size-cap')
     }
+    let text: string
     try {
-      text = safeText(text)
+      text = safeText(snapshot)
     } catch (e) {
       if (e instanceof ScrubBudgetExceededError) return withholdToolResult('scrub-budget')
       return withholdToolResult('redact')

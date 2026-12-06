@@ -515,10 +515,13 @@ export class SpendIntentCapacityError extends DefiniteSpendFailure {
 
 /** A keyed settlement predates the in-memory cache; it is never re-executed. */
 export class SettledIntentTombstoneError extends Error {
-  constructor() {
+  constructor(kind: 'keyed' | 'keyless' = 'keyed') {
     super(
-      'This idempotency key already settled, but its result is no longer cached ' +
-        '(evicted or from before a restart). Refusing to settle it again; use a new key.'
+      kind === 'keyed'
+        ? 'This idempotency key already settled, but its result is no longer cached ' +
+          '(evicted or from before a restart). Refusing to settle it again; use a new key.'
+        : 'This payment already settled, but its result is no longer cached ' +
+          '(evicted or from before a restart). Refusing to settle it again; retry without an idempotencyKey.'
     )
     this.name = 'SettledIntentTombstoneError'
   }
@@ -1795,7 +1798,7 @@ async function admitAndRun<T>(
   const tombstone = tombstones.get(identityDigest(key))
   if (tombstone !== undefined) {
     assertFingerprint(tombstone, identityDigest(fingerprint))
-    throw new SettledIntentTombstoneError()
+    throw new SettledIntentTombstoneError(isKeyedIntent(key, undefined) ? 'keyed' : 'keyless')
   }
 
   const locked = unresolved.get(key)

@@ -109,6 +109,14 @@ export function setLastScrubInvoked(value: boolean): void {
   lastScrubInvoked = value
 }
 
+/** Record a size withhold without allocating a T-byte dummy (MIN-2). */
+export function noteSizeWithhold(): void {
+  lastScrubInvoked = false
+  lastWithholdReason = 'size'
+  emitScrubBudgetExceeded()
+}
+
+
 export type WithholdReason = 'size' | 'encode' | 'cap' | 'deadline'
 export let lastWithholdReason: WithholdReason | undefined
 
@@ -245,8 +253,16 @@ export function jsonByteLengthCapped(value: unknown, limit: number): number | 'o
     const obj = v as object
     if (seen.has(obj)) return false
     seen.add(obj)
+    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(obj)) {
+      // JSON of a Buffer is {"type":"Buffer","data":[...]} — reject on a
+      // lower bound without materializing toJSON() past the cap (RB-10).
+      const remaining = cap - bytes
+      if (obj.length * 2 >= remaining) return false
+    }
     if (typeof (obj as { toJSON?: unknown }).toJSON === 'function') {
-      return walk((obj as { toJSON: () => unknown }).toJSON())
+      const toJSON = (obj as { toJSON: () => unknown }).toJSON
+      const snap = toJSON.call(obj)
+      return walk(snap)
     }
     if (Array.isArray(obj)) {
       if (!add('[')) return false
@@ -274,39 +290,6 @@ export function jsonByteLengthCapped(value: unknown, limit: number): number | 'o
   } catch {
     return 'overflow'
   }
-}
-
-/**
- * Read an untrusted byte stream, stop at T+1, and withhold (exact placeholder,
- * no prefix) if the UTF-8 size reaches T (W2).
- */
-export async function readUntrustedStream(stream: ReadableStream<Uint8Array>): Promise<string> {
-  lastScrubInvoked = false
-  const reader = stream.getReader()
-  const chunks: Buffer[] = []
-  let bytes = 0
-  const stopAt = WITHHOLD_THRESHOLD_BYTES + 1
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value) continue
-      const remaining = stopAt - bytes
-      if (value.byteLength >= remaining) {
-        lastWithholdReason = 'size'
-        emitScrubBudgetExceeded()
-        await reader.cancel().catch(() => undefined)
-        return SCRUB_BUDGET_PLACEHOLDER
-      }
-      chunks.push(Buffer.from(value))
-      bytes += value.byteLength
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  const buf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
-  const gated = enforceWithholdOnSize(buf)
-  return typeof gated === 'string' ? gated : gated.proceed
 }
 
 export type ScrubDeadlineCtx = {

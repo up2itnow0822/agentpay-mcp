@@ -212,8 +212,12 @@ function skipWs(text: string, i: number): number {
   return i
 }
 
-function parseJsonString(text: string, start: number): { raw: string; end: number } | null {
-  if (text[start] !== '"') return null
+function parseJsonString(
+  text: string,
+  start: number,
+  quote: '"' | "'" = '"',
+): { raw: string; end: number } | null {
+  if (text[start] !== quote) return null
   let i = start + 1
   while (i < text.length) {
     const ch = text[i]!
@@ -221,14 +225,14 @@ function parseJsonString(text: string, start: number): { raw: string; end: numbe
       i += text[i + 1] === 'u' ? 6 : 2
       continue
     }
-    if (ch === '"') return { raw: text.slice(start + 1, i), end: i + 1 }
+    if (ch === quote) return { raw: text.slice(start + 1, i), end: i + 1 }
     i++
   }
   return null
 }
 
 function decodeJsonKey(rawKey: string): string {
-  return rawKey.replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) =>
+  return rawKey.replace(/\\"/g, '"').replace(/\\'/g, "'").replace(/\\\\/g, '\\').replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) =>
     String.fromCharCode(parseInt(h, 16))
   )
 }
@@ -575,14 +579,15 @@ function tryJsonStringPair(
   q: number,
   keyParsedArg?: { raw: string; end: number } | null
 ): { end: number; out: string | null } | null {
-  if (text[q] !== '"') return null
-  const keyParsed = keyParsedArg ?? parseJsonString(text, q)
+  const quote = text[q]
+  if (quote !== '"' && quote !== "'") return null
+  const keyParsed = keyParsedArg ?? parseJsonString(text, q, quote)
   if (!keyParsed) return null
   let j = skipWs(text, keyParsed.end)
   if (text[j] !== ':') return null
   j = skipWs(text, j + 1)
-  if (text[j] !== '"') return null
-  const valParsed = parseJsonString(text, j)
+  if (text[j] !== quote) return null
+  const valParsed = parseJsonString(text, j, quote)
   if (!valParsed) return null
   const rawVal = valParsed.raw
   const rawKey = keyParsed.raw
@@ -594,7 +599,7 @@ function tryJsonStringPair(
   const already = rawVal === '[redacted]' || rawVal.startsWith('[redacted-')
   if (!already && shouldMaskSensitiveKeyValue(key, rawVal)) {
     const escapedKey = JSON.stringify(key).slice(1, -1)
-    return { end: valParsed.end, out: `"${escapedKey}":"[redacted]"` }
+    return { end: valParsed.end, out: `${quote}${escapedKey}${quote}:${quote}[redacted]${quote}` }
   }
   return { end: valParsed.end, out: null }
 }
@@ -602,7 +607,7 @@ function tryJsonStringPair(
 /** Single-pass JSON-string + key=value mask; mid-pass ticks every 64 KiB at token boundaries. */
 function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'checkMidPass'>): string {
   const needKv = text.includes(':') || text.includes('=')
-  let needJson = text.includes('"')
+  let needJson = text.includes('"') || text.includes("'")
   if (!needKv && !needJson) return text
   const parts: string[] = []
   let i = 0
@@ -654,10 +659,11 @@ function maskJsonAndKvFieldsLinear(text: string, ctx?: Pick<ScrubDeadlineCtx, 'c
     }
   }
   while (i < len) {
-    if (needJson && text[i] === '"') {
-      const keyParsed = parseJsonString(text, i)
+    if (needJson && (text[i] === '"' || text[i] === "'")) {
+      const quote = text[i] as '"' | "'"
+      const keyParsed = parseJsonString(text, i, quote)
       if (!keyParsed) {
-        needJson = false
+        if (quote === '"') needJson = false
       } else {
         const pair = tryJsonStringPair(text, i, keyParsed)
         if (pair) {
