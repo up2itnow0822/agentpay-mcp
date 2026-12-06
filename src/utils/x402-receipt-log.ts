@@ -32,6 +32,28 @@ export interface X402SettlementReceipt {
   settledAt: number
   replayCount: number
   lastReplayAt?: number
+  /** Outcome kind only (C-11). No body bytes, no size numbers. */
+  kind?:
+    | 'ok'
+    | 'bodyless'
+    | 'oversize'
+    | 'unrenderable'
+    | 'decode_failure'
+    | 'stall'
+    | 'transport_error'
+  /** Closed reason tag only. */
+  reason?:
+    | 'invalid_utf8'
+    | 'lone_surrogate'
+    | 'scrub_deadline'
+    | 'scrub_cap'
+    | 'wire_cap'
+    | 'declared_cap'
+    | 'reset'
+    | 'parse'
+    | 'unsupported_encoding'
+  completeness?: 'proven' | 'unproven'
+  source?: 'measured' | 'declared'
 }
 
 const receipts: X402SettlementReceipt[] = []
@@ -117,6 +139,25 @@ export function recordX402Settlement(entry: {
   latestByIntent.set(entry.intentKey, receipt)
   evictIfNeeded()
   return receipt
+}
+
+export type X402SettlementTags = Pick<
+  X402SettlementReceipt,
+  'kind' | 'reason' | 'completeness' | 'source'
+>
+
+/** Attach C-11 outcome tags (kind/reason/completeness/source only) to the latest receipt. */
+export function annotateX402Settlement(
+  intentKey: string,
+  tags: X402SettlementTags,
+): X402SettlementReceipt | undefined {
+  const existing = latestByIntent.get(intentKey)
+  if (!existing) return undefined
+  if (tags.kind !== undefined) existing.kind = tags.kind
+  if (tags.reason !== undefined) existing.reason = tags.reason
+  if (tags.completeness !== undefined) existing.completeness = tags.completeness
+  if (tags.source !== undefined) existing.source = tags.source
+  return existing
 }
 
 export function recordX402SettlementReplay(

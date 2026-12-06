@@ -23,6 +23,7 @@ import { dirname, join } from 'node:path'
 import { classifySpendError, isEvmTxHash } from 'agentwallet-sdk'
 import { z } from 'zod'
 import { normalizeHost } from './net-guard.js'
+import { logErr } from './sink.js'
 
 /**
  * In-process spend-intent cache so an identical send_token, swap_tokens, or
@@ -514,10 +515,13 @@ export class SpendIntentCapacityError extends DefiniteSpendFailure {
 
 /** A keyed settlement predates the in-memory cache; it is never re-executed. */
 export class SettledIntentTombstoneError extends Error {
-  constructor() {
+  constructor(kind: 'keyed' | 'keyless' = 'keyed') {
     super(
-      'This idempotency key already settled, but its result is no longer cached ' +
-        '(evicted or from before a restart). Refusing to settle it again; use a new key.'
+      kind === 'keyed'
+        ? 'This idempotency key already settled, but its result is no longer cached ' +
+          '(evicted or from before a restart). Refusing to settle it again; use a new key.'
+        : 'This payment already settled, but its result is no longer cached ' +
+          '(evicted or from before a restart). Refusing to settle it again; retry without an idempotencyKey.'
     )
     this.name = 'SettledIntentTombstoneError'
   }
@@ -1121,7 +1125,7 @@ function compactJournal(path: string, dir: string): void {
     journalBytes = compactedBytes = Buffer.byteLength(text)
   } catch (error: unknown) {
     compactedBytes = journalBytes // back off; the old journal is intact
-    console.error(
+    logErr(
       `[agentpay] spend journal compaction failed; keeping the existing journal: ${error instanceof Error ? error.message : String(error)}`
     )
   }
@@ -1745,6 +1749,8 @@ function releaseStateDirLock(): void {
 
 type SpendIntentOptions<T> = {
   durable?: boolean
+  /** If set, a settled result may become durable even when `durable` was false (D1-a withheld). */
+  durableWhen?: (_value: T) => boolean
   fingerprint?: string
   shouldSettle?: (_value: T) => boolean
   /**
@@ -1756,6 +1762,14 @@ type SpendIntentOptions<T> = {
    * post-settlement failure installs the lock.
    */
   lockScope?: readonly string[]
+}
+
+/** Peek a settled intent without running it. Used so a durable withhold replay is not hidden by a later session lookup. */
+export function peekSettledSpendIntent<T>(key: string): T | undefined {
+  ensureJournalLoaded()
+  pruneExpired()
+  const existing = touch(settledDurable, key) ?? settledEphemeral.get(key)
+  return existing ? (existing.value as T) : undefined
 }
 
 export async function withSpendIntent<T>(
@@ -1792,7 +1806,7 @@ async function admitAndRun<T>(
   const tombstone = tombstones.get(identityDigest(key))
   if (tombstone !== undefined) {
     assertFingerprint(tombstone, identityDigest(fingerprint))
-    throw new SettledIntentTombstoneError()
+    throw new SettledIntentTombstoneError(isKeyedIntent(key, undefined) ? 'keyed' : 'keyless')
   }
 
   const locked = unresolved.get(key)
@@ -1844,7 +1858,7 @@ async function admitAndRun<T>(
     const entry: SettledIntent<T> = {
       settledAt: Date.now(),
       value,
-      durable: Boolean(options?.durable),
+      durable: Boolean(options?.durable) || Boolean(options?.durableWhen?.(value)),
       fingerprint,
     }
     if (entry.durable) {
