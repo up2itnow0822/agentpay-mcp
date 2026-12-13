@@ -1,36 +1,31 @@
 /**
  * bridge.ts — bridge_usdc tool.
  *
- * Wraps agentwallet-sdk v6 BridgeModule (CCTP V2 cross-chain USDC bridge).
+ * Default-off and fail-closed in 5.0.x (SEC-20261204-01 / Bill D-18).
+ *
+ * The tool is registered and listed ONLY when AGENTPAY_ENABLE_BRIDGE_USDC is
+ * exactly "1" (see utils/tool-registry.ts, the registry both tools/list and the
+ * dispatcher read). Even then the MCP handler is a stub that rejects every call
+ * with "bridge_usdc unavailable until 8.0.0": no signer, wallet, RPC or network
+ * call, and it never reads AGENTPAY_ALLOW_UNPOLICED_SPEND. Execution logic
+ * lives in `handleBridgeUsdcExecution` (bridge-usdc-execution.ts) for tests and
+ * the 8.0.0 re-enable; it is not wired to the MCP dispatcher.
  */
 import { z } from 'zod'
-import { createBridge } from 'agentwallet-sdk'
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyWalletClient = any
-import { getWallet } from '../utils/client.js'
 import { textContent, formatError } from '../utils/format.js'
-import { assertConfiguredBridgeSource } from '../utils/wallet-chain.js'
 import {
   DefiniteSpendFailure,
   IDEMPOTENCY_KEY_JSON_SCHEMA,
   IdempotencyKeyZodSchema,
-  bridgeUsdcIntentIdentity,
-  classifyBridgeApproveUsdc,
-  requireSettlementHash,
-  runClassifiedSpend,
-  withSpendIntent,
-  wrapDefiniteSdkReads,
 } from '../utils/spend-intent.js'
-import { withReservedSpend } from './budget.js'
-import { parseAmountStrict } from '../utils/amount.js'
+
+export { handleBridgeUsdcExecution } from './bridge-usdc-execution.js'
 
 // Supported CCTP V2 chain names
 const SUPPORTED_CHAINS = [
   'base', 'ethereum', 'optimism', 'arbitrum', 'polygon',
   'avalanche', 'linea', 'unichain', 'sonic', 'worldchain',
 ] as const
-
-type SupportedChain = (typeof SUPPORTED_CHAINS)[number]
 
 // ─── Schema ────────────────────────────────────────────────────────────────
 
@@ -61,10 +56,11 @@ export const bridgeUsdcTool = {
   name: 'bridge_usdc',
   description:
     'Bridge USDC across chains using Circle\'s CCTP V2 protocol. ' +
-    'Supported chains: base, ethereum, optimism, arbitrum, polygon, avalanche, linea, unichain, sonic, worldchain. ' +
-    'The bridge approves USDC, burns on source, polls Circle IRIS for attestation, then mints on destination. ' +
-    'Identical retries replay the original burn/mint; pass idempotencyKey to distinguish two equal bridges. ' +
-    'An RPC drop after broadcast fail-closes instead of burning a second time.',
+    'UNAVAILABLE until 8.0.0 (default-off in AgentPay MCP 5.0.x): listed only when ' +
+    'AGENTPAY_ENABLE_BRIDGE_USDC=1, and even then every call is rejected without any ' +
+    'on-chain bridge, signer or network call. ' +
+    'Supported chains when re-enabled: base, ethereum, optimism, arbitrum, polygon, ' +
+    'avalanche, linea, unichain, sonic, worldchain.',
   inputSchema: {
     type: 'object' as const,
     properties: {
@@ -94,89 +90,16 @@ export const bridgeUsdcTool = {
 
 // ─── Handler ───────────────────────────────────────────────────────────────
 
+/** MCP tool surface: fail-closed stub (no signer, wallet, RPC or network call; reads no env). */
 export async function handleBridgeUsdc(
-  input: BridgeUsdcInput
+  _input: BridgeUsdcInput
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
   try {
-    const wallet = getWallet()
-
-    if (input.fromChain === input.toChain) {
-      throw new Error('fromChain and toChain must be different')
-    }
-
-    assertConfiguredBridgeSource(input.fromChain, 'bridge_usdc')
-
-    // Parse USDC amount (6 decimals) — strict string parsing, no float rounding
-    const USDC_DECIMALS = 6
-    const rawAmount = parseAmountStrict(input.amount, USDC_DECIMALS)
-    const intent = bridgeUsdcIntentIdentity({
-      fromChain: input.fromChain,
-      toChain: input.toChain,
-      rawAmount,
-      idempotencyKey: input.idempotencyKey,
-    })
-
-    const { value, replayed } = await withSpendIntent(
-      intent.key,
-      async () => {
-      // Enforce the in-process spend policy before burning USDC on the source
-      // chain. rawAmount is USDC 6-decimal base units; enforceSpendPolicy
-      // normalises it to the policy's 9-decimal ETH-equivalent caps (1 USDC
-      // counts as 1 ETH-equivalent) — never compare 6-decimal base units
-      // against wei-scale caps directly. CCTP mints to the burning wallet's own
-      // address, so the policy merchant is the agent wallet itself: allowlist-only
-      // policies must include the agent wallet address to permit bridging.
-      const bridgeRecipient = wallet.walletClient?.account?.address
-      if (!bridgeRecipient) {
-        throw new DefiniteSpendFailure(
-          'Wallet client has no account; cannot verify spend policy for bridge_usdc.'
-        )
-      }
-      return withReservedSpend(
-        {
-          merchant: bridgeRecipient,
-          amount: rawAmount,
-          decimals: USDC_DECIMALS,
-        },
-        async () => {
-      const bridge = classifyBridgeApproveUsdc(
-        wrapDefiniteSdkReads(
-          createBridge(wallet.walletClient as AnyWalletClient, input.fromChain as SupportedChain)
-        )
-      )
-      const result = await runClassifiedSpend(wallet.walletClient, () =>
-        bridge.bridge(rawAmount, input.toChain as SupportedChain)
-      )
-      const burnTxHash = requireSettlementHash(result.burnTxHash, 'bridge_usdc burn')
-      const mintTxHash = requireSettlementHash(result.mintTxHash, 'bridge_usdc mint')
-
-      return {
-        success: true as const,
-        burnTxHash,
-        mintTxHash,
-        fromChain: result.fromChain,
-        toChain: result.toChain,
-        recipient: result.recipient,
-        amount: input.amount,
-        rawAmount: rawAmount.toString(),
-        elapsedMs: result.elapsedMs,
-      }
-        }
-      )
-      },
-      {
-        durable: Boolean(input.idempotencyKey?.trim()),
-        fingerprint: intent.fingerprint,
-      }
+    throw new DefiniteSpendFailure(
+      'bridge_usdc unavailable until 8.0.0. ' +
+        'bridge_usdc is disabled in AgentPay MCP 5.0.0 (route A). ' +
+        'No signer, wallet, RPC or network call is made; no on-chain CCTP bridge is performed.'
     )
-
-    return {
-      content: [
-        textContent(
-          JSON.stringify(replayed ? { ...value, idempotentRetry: true } : value)
-        ),
-      ],
-    }
   } catch (error: unknown) {
     return {
       content: [textContent(formatError(error, 'bridge_usdc'))],

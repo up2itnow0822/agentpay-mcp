@@ -23,6 +23,7 @@ import {
 } from '../src/utils/format.js';
 
 const indexSource = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+const registrySource = readFileSync(new URL('../src/utils/tool-registry.ts', import.meta.url), 'utf8');
 
 /** The hostile value an agent might lift out of a paid response body. */
 const HOSTILE_METHOD =
@@ -109,8 +110,13 @@ describe('dispatcher error envelope', () => {
   });
 
   it('sanitizes the tool name in both dispatcher exits', () => {
-    // "Unknown tool" and the catch both interpolate the requested name.
-    const nameEchoes = indexSource.match(/\$\{sanitizeUntrustedInline\(name, 64\)\}/g) ?? [];
-    expect(nameEchoes.length).toBe(2);
+    // "Unknown tool" (now built once in src/utils/tool-registry.ts, shared by the
+    // dispatcher's registry gate and its default branch) and the catch (index.ts)
+    // both interpolate the requested name.
+    const catchEchoes = indexSource.match(/\$\{sanitizeUntrustedInline\(name, 64\)\}/g) ?? [];
+    expect(catchEchoes.length).toBe(1);
+    const unknownEchoes = registrySource.match(/\$\{sanitizeUntrustedInline\(name, 64\)\}/g) ?? [];
+    expect(unknownEchoes.length).toBe(1);
+    expect(indexSource).toContain('unknownToolResult(registry, name)');
   });
 });

@@ -7,13 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased] — 5.0.x
+## [Unreleased] — 5.0.x on agentwallet-sdk 7.0.0
+
+### Notes for installers
+- npm may print a **deprecation notice** for `agentwallet-sdk@7.0.0` when installing
+  `agentpay-mcp@5.0.0`. The SDK line in use is deprecated; **agentwallet-sdk 8.x**
+  is the planned next coordinated adoption with **agentpay-mcp 8.0.0**.
+- **5.0.0 remains on SDK 7.0.0** on purpose: wrapper mitigations in this package
+  enforce factory wallet binding, x402 term binding, queued-transfer detection, and
+  bounded identity broker I/O without requiring an SDK major bump.
+- Upgrading from **4.3.0**: reinstall, set deployment identity env
+  (`AGENT_WALLET_CODE_HASH` or factory binding), expect `swap_tokens` disabled
+  (route A) and `bridge_usdc` unlisted by default (`AGENTPAY_ENABLE_BRIDGE_USDC`),
+  and review x402 pay-to /
+  cap binding requirements on paid tools.
 
 ### Security
 - Temporary npm override pins `ws` to `8.23.1` (GHSA-37g9-w4hg-h9qr) while
   `viem` stays exactly `2.57.4`. The real fix is: `agentwallet-sdk` ships
   `viem >= 2.58.10`, then agentpay-mcp bumps `agentwallet-sdk` and drops this
   override (8.0.0 queue; https://github.com/up2itnow0822/agentpay-mcp/issues/114).
+
+### STOP (requires agentwallet-sdk 8.x — not in this release)
+- Native SDK 8 deployment identity inside `createWallet` (factory binding at SDK layer).
+- SDK 8 structured `agentTransferToken` return values (`executed` / `queued` objects without receipt parsing).
+- SwapModule AgentAccount execution path with SDK-enforced output floors (SDK 8).
+
+### Breaking
+- **Breaking:** `swap_tokens` is **disabled on the MCP tool surface** (route A) in
+  5.0.x: the handler returns a disabled error with schema retained; no on-chain
+  swap. Internal execution paths remain for regression tests and a future SDK 8
+  re-enable.
+- **Breaking:** `bridge_usdc` is **default-off and fail-closed** in 5.0.x
+  (SEC-20261204-01, Bill D-18). It is registered and listed only when
+  `AGENTPAY_ENABLE_BRIDGE_USDC` is exactly `1`; `tools/list` and the dispatcher
+  read one shared registry, so with the flag off (unset, `0`, `true`, empty, any
+  other value) a `bridge_usdc` call is rejected as an unknown tool and no handler
+  runs. With the flag on the handler still rejects every call
+  (`bridge_usdc unavailable until 8.0.0`) with no signer, wallet, RPC or network
+  call, and never reads `AGENTPAY_ALLOW_UNPOLICED_SPEND`. The real bridge ships
+  in 8.0.0. `AGENTPAY_ENABLE_EOA_BRIDGE` is removed and not read. Note: 4.3.0
+  registered `bridge_usdc` unconditionally.
+
+### Security (SDK 7 wrappers)
+- ERC-20 `Transfer` receipt matching uses the canonical viem `encodeEventTopics`
+  topic; bounded 402 JSON depth uses an iterative walk (no stack blow-up at depth 10k).
+- Wallet binding env (`AGENT_WALLET_FACTORY`, `AGENT_WALLET_TOKEN_CONTRACT`,
+  `AGENT_WALLET_TOKEN_ID`) is enforced before `send_payment`, `send_token`,
+  and x402 writes (`requireBinding` on value-moving handlers).
+- When swaps are re-enabled, `minAmountOut` is required on the execution path;
+  while route A is disabled the MCP schema keeps `minAmountOut` optional.
+- Token transfers classify queued owner-approval outcomes from receipts instead
+  of reporting "Payment Sent" when nothing moved.
+- Internal bridge execution paths keep attestation guards for regression tests;
+  the MCP `bridge_usdc` tool is default-off and rejects every call until 8.0.0.
+- UAID resolution uses bounded timeout and cache TTL from operator env.
+- `verify_agent_uaid` never sets `verified: true` on 5.0.x; broker attestation and
+  raw broker claims only (on-chain ERC-8004 verification deferred to 8.0.0).
+- Decoy PAYMENT-REQUIRED headers cannot skip 402 body bounds or resource.url binding; comparable URL normalization is linear-time with 8 KiB / 256-param caps.
+
+---
 
 ## [5.0.0] - 2026-10-25
 
@@ -122,7 +175,8 @@ which maps each finding to its repair and proving test.
   failure.
 - F16: `send_payment` supports `idempotencyKey`, replays identical retries, and
   locks on an ambiguous broadcast.
-- `npm audit --omit=dev` and `npm audit` report 0 vulnerabilities.
+- `npm audit --audit-level=high` reports 0 high or critical vulnerabilities; remaining moderate findings are tracked (not claimed as zero).
+- Known: nested ws <8.23.0 via viem 2.57.4 (GHSA-37g9, client-side DoS on WebSocket transport). npm overrides don't propagate to consumers; until the next release, add `"overrides": {"ws": "^8.23.0"}` in your own app.
 
 ### Added
 - `x402_quote` tool: reads an endpoint's x402 terms without paying (28 MCP

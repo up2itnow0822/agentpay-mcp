@@ -146,7 +146,7 @@ import {
 
 import { swapTokensTool, handleSwapTokens, SwapTokensSchema } from './tools/swap.js';
 
-import { bridgeUsdcTool, handleBridgeUsdc, BridgeUsdcSchema } from './tools/bridge.js';
+import { handleBridgeUsdc, BridgeUsdcSchema } from './tools/bridge.js';
 
 import {
   setSpendPolicyTool,
@@ -187,6 +187,7 @@ import {
 } from './tools/otel-budget.js';
 
 import { formatError, sanitizeUntrustedInline, textContent } from './utils/format.js';
+import { buildToolRegistry, isRegisteredTool, unknownToolResult } from './utils/tool-registry.js';
 
 // ─── Server configuration ──────────────────────────────────────────────────
 
@@ -201,7 +202,9 @@ const SERVER_CAPABILITIES = {
 
 // ─── Tool registry ─────────────────────────────────────────────────────────
 
-const ALL_TOOLS = [
+// Always-on tools. bridge_usdc is NOT here: it is added by buildToolRegistry()
+// only when AGENTPAY_ENABLE_BRIDGE_USDC === "1" (SEC-20261204-01 / D-18).
+const BASE_TOOLS = [
   // v1.0.0 tools
   deployWalletTool,
   getWalletInfoTool,
@@ -225,8 +228,6 @@ const ALL_TOOLS = [
   getBalancesTool,
   // v4.0.0 — swap
   swapTokensTool,
-  // v4.0.0 — bridge
-  bridgeUsdcTool,
   // v4.0.0 — budget
   setSpendPolicyTool,
   checkBudgetTool,
@@ -243,6 +244,12 @@ const ALL_TOOLS = [
   otelBudgetStatusTool,
 ];
 
+/**
+ * The one registry both tools/list and tools/call read. Rebuilt per request so
+ * the list and the dispatcher always agree for the current environment.
+ */
+const getToolRegistry = () => buildToolRegistry(BASE_TOOLS, process.env);
+
 // ─── Server initialization ─────────────────────────────────────────────────
 
 const server = new Server(SERVER_INFO, {
@@ -253,7 +260,7 @@ const server = new Server(SERVER_INFO, {
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
-    tools: ALL_TOOLS,
+    tools: getToolRegistry(),
   };
 });
 
@@ -261,6 +268,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 
 server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest) => {
   const { name, arguments: args } = request.params;
+
+  // Unregistered names (including bridge_usdc while its flag is off) are
+  // rejected here as unknown tools; no handler, wallet or signer is reached.
+  const registry = getToolRegistry();
+  if (!isRegisteredTool(registry, name)) {
+    return unknownToolResult(registry, name);
+  }
 
   try {
     switch (name) {
@@ -427,17 +441,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
       }
 
       default:
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text:
-                `❌ Unknown tool: "${sanitizeUntrustedInline(name, 64)}". ` +
-                `Available tools: ${ALL_TOOLS.map(t => t.name).join(', ')}`,
-            },
-          ],
-          isError: true,
-        };
+        return unknownToolResult(registry, name);
     }
   } catch (error: unknown) {
     // Route through the same envelope every handler uses. Schema validation
