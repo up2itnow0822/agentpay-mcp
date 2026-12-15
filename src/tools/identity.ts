@@ -37,7 +37,7 @@ import { getConfig } from '../utils/client.js'
 import {
   textContent,
   formatError,
-  formatUntrustedBody,
+  appendUntrustedBody,
   noControlChars,
 } from '../utils/format.js'
 
@@ -152,7 +152,7 @@ export function boundUntrustedValue(value: unknown, depth = 0): unknown {
 }
 
 /** Build the second content block holding all untrusted fields, if any. */
-function untrustedBlock(untrusted: Record<string, unknown>): { type: 'text'; text: string } | null {
+function untrustedBlock(untrusted: Record<string, unknown>): { type: 'text'; text: string; withheld?: boolean } | null {
   const entries = Object.entries(untrusted).filter(([, v]) => v !== undefined)
   if (entries.length === 0) return null
   const bounded = boundUntrustedValue(Object.fromEntries(entries))
@@ -162,10 +162,12 @@ function untrustedBlock(untrusted: Record<string, unknown>): { type: 'text'; tex
   } catch {
     serialized = '"[unrenderable value]"'
   }
-  return textContent(
-    `${UNTRUSTED_IDENTITY_NARRATION}\n` +
-      formatUntrustedBody(serialized, MAX_UNTRUSTED_IDENTITY_LEN)
+  const built = appendUntrustedBody(
+    `${UNTRUSTED_IDENTITY_NARRATION}\n`,
+    serialized,
+    MAX_UNTRUSTED_IDENTITY_LEN,
   )
+  return { ...textContent(built.text), withheld: built.withheld }
 }
 
 function buildResult(
@@ -175,8 +177,8 @@ function buildResult(
   const block = untrustedBlock(untrusted)
   const summary = { ...trusted, untrustedMetadata: block !== null }
   const content = [textContent(JSON.stringify(summary))]
-  if (block) content.push(block)
-  return { content }
+  if (block) content.push(textContent(block.text))
+  return { content, ...(block?.withheld ? { isError: true } : {}) }
 }
 
 // ─── Typed validators for remote values ────────────────────────────────────

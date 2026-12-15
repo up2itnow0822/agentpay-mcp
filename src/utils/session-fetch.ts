@@ -150,15 +150,9 @@ async function cancelResponseBody(response: Response): Promise<void> {
   try {
     if (response.body && typeof response.body.cancel === 'function') {
       await response.body.cancel();
-      return;
     }
   } catch {
-    // ignore cancel races
-  }
-  try {
-    await response.arrayBuffer();
-  } catch {
-    // ignore already-consumed / aborted bodies
+    // ignore cancel races / already-consumed bodies
   }
 }
 

@@ -1,0 +1,105 @@
+(!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+  - ESM syntax in a file loaded as CommonJS (vitest.config.ts:1:1). Use a `.mjs` extension or set `"type": "module"` in the closest package.json
+Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+
+ RUN  v4.1.12 /workspace/maintainer/sec-20261204-01-bridge/work/pr-sev3
+
+ ✓ tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: E7-1 / E7-2 / R-1 402 / C-3 reset (N5) > E7-1 unpaid: 103 then a truncated framed 200 is a typed error, never ok 19ms
+ × tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: E7-1 / E7-2 / R-1 402 / C-3 reset (N5) > C-3/ST-4: a compressed first-byte socket reset is transport_error, not decode_failure 9ms
+   → {"kind":"decode_failure","encoding":"gzip"}: expected 'decode_failure' to be 'transport_error' // Object.is equality
+ × tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: E7-1 / E7-2 / R-1 402 / C-3 reset (N5) > R-1/C-14: an unframed close-delimited 402 is never ok, while a 63 KiB framed challenge still parses 8ms
+   → unframed close-delimited 402 must never be ok: expected 'ok' not to be 'ok' // Object.is equality
+ ✓ tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: paid E7-1 / E7-2 / C-14 pay (N5 entry points) > E7-1 paid: 103 then a truncated framed 200 locks host and payee 16ms
+ ✓ tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: paid E7-1 / E7-2 / C-14 pay (N5 entry points) > E7-2 paid: 103 then 101 locks host and payee 5ms
+ ✓ tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: paid E7-1 / E7-2 / C-14 pay (N5 entry points) > C-14: a 63 KiB framed valid challenge still pays 7ms
+ × tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: durable reason, session replay, formatting refusal > a formatting refusal keeps its own reason (not invalid_utf8) 1ms
+   → {"text":"trusted\nPayment settled. The response body was withheld by the redaction guard; it cannot be retrieved through agentpay-mcp. Do not pay again.\nResult withheld by redaction guard. Check status before retrying; a payment may have executed. Do not retry.","isError":true,"withheld":true,"durableWithhold":true,"lock":false}: expected undefined to be 'scrub_deadline' // Object.is equality
+ × tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: durable reason, session replay, formatting refusal > session_start replay after a settled withhold returns the stored reason and does not pay twice 13ms
+   → second payment must not fire; second text=🔐 **x402 Session Established**
+
+  Session ID:    1b9c1dff-7506-45ec-9661-73b707e2336c
+  Endpoint:      http://127.0.0.1:44643/sess
+  Scope:         prefix
+  Network:       Base Mainnet
+  TTL:           60m (expires 2026-12-06T04:07:44.000Z: expected 2 to be 1 // Object.is equality
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: E7-1 / E7-2 / R-1 402 / C-3 reset (N5) > C-3/ST-4: a compressed first-byte socket reset is transport_error, not decode_failure
+AssertionError: {"kind":"decode_failure","encoding":"gzip"}: expected 'decode_failure' to be 'transport_error' // Object.is equality
+
+Expected: "transport_error"
+Received: "decode_failure"
+
+ ❯ tests/cto-sev3-r3-redfirst.test.ts:235:53
+    233|       })
+    234|       const outcome = attached(res) ?? (await readBodyOutcome(res))
+    235|       expect(outcome.kind, JSON.stringify(outcome)).toBe('transport_er…
+       |                                                     ^
+    236|       if (outcome.kind === 'transport_error') expect(outcome.reason).t…
+    237|     } finally {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+
+ FAIL  tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: E7-1 / E7-2 / R-1 402 / C-3 reset (N5) > R-1/C-14: an unframed close-delimited 402 is never ok, while a 63 KiB framed challenge still parses
+AssertionError: unframed close-delimited 402 must never be ok: expected 'ok' not to be 'ok' // Object.is equality
+ ❯ tests/cto-sev3-r3-redfirst.test.ts:283:79
+    281|     }
+    282|
+    283|     expect(unframedKind, 'unframed close-delimited 402 must never be o…
+       |                                                                               ^
+    284|     expect(unframedJsonOk, 'unframed 402 must not json() as a clean ch…
+    285|   })
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯
+
+ FAIL  tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: durable reason, session replay, formatting refusal > a formatting refusal keeps its own reason (not invalid_utf8)
+AssertionError: {"text":"trusted\nPayment settled. The response body was withheld by the redaction guard; it cannot be retrieved through agentpay-mcp. Do not pay again.\nResult withheld by redaction guard. Check status before retrying; a payment may have executed. Do not retry.","isError":true,"withheld":true,"durableWithhold":true,"lock":false}: expected undefined to be 'scrub_deadline' // Object.is equality
+
+- Expected:
+"scrub_deadline"
+
++ Received:
+undefined
+
+ ❯ tests/cto-sev3-r3-redfirst.test.ts:383:45
+    381|     expect(built.withheld || built.isError).toBe(true)
+    382|     const rec = built as { reason?: string }
+    383|     expect(rec.reason, JSON.stringify(rec)).toBe('scrub_deadline')
+       |                                             ^
+    384|     expect(rec.reason).not.toBe('invalid_utf8')
+    385|   })
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯
+
+ FAIL  tests/cto-sev3-r3-redfirst.test.ts > J2 red-first: durable reason, session replay, formatting refusal > session_start replay after a settled withhold returns the stored reason and does not pay twice
+AssertionError: second payment must not fire; second text=🔐 **x402 Session Established**
+
+  Session ID:    1b9c1dff-7506-45ec-9661-73b707e2336c
+  Endpoint:      http://127.0.0.1:44643/sess
+  Scope:         prefix
+  Network:       Base Mainnet
+  TTL:           60m (expires 2026-12-06T04:07:44.000Z: expected 2 to be 1 // Object.is equality
+
+- Expected
++ Received
+
+- 1
++ 2
+
+ ❯ tests/cto-sev3-r3-redfirst.test.ts:405:103
+    403|       const secondText = textOf(second)
+    404|       // Payment-safety first (must not depend on receipt field presen…
+    405|       expect(payments.count, 'second payment must not fire; second tex…
+       |                                                                                                       ^
+    406|       expect(secondText).toContain(PAID_UNRENDERABLE_SENTENCE)
+    407|       expect(isLock(secondText)).toBe(false)
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  4 failed | 4 passed (8)
+   Start at  21:07:43
+   Duration  959ms (transform 484ms, setup 157ms, import 605ms, tests 79ms, environment 0ms)
+

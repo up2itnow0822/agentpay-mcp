@@ -1,0 +1,87 @@
+Round-3 red-first against published head 982d199cc6eebd067f60ad3fae09ffec291f00c8
+on cloud/sev3-response-bounds-20261205 (America/Chicago, CST / UTC-6).
+These rows were observed on that head BEFORE any round-3 src fix.
+Official tests: tests/cto-sev3-r3-redfirst.test.ts (N5: production
+nodeHttpConnector, raw net.Server, C-9 canary, real entry points).
+RB-9: tests/cto-sev3-rb9-bars.test.ts + tests/helpers/rb9-case.mjs
+and rb9-server.mjs (fresh process, body pre-built, server in a separate
+process, --expose-gc, 2 ms sampling + resourceUsage().maxRSS).
+
+ADR docs/adr/ADR-agentpay-mcp-response-bounds.md remained
+sha256 44504d53f6442f7412b69dc604f9f6f2796324647801b65a8816aa2f94065def
+(byte-identical). Existing test files were not edited. Frozen box
+evidence under probes-sev3/ and second-model-sev3/ was not modified.
+
+J2 rows that were RED at 982d199 (ADR-correct assertions failed):
+
+1. C-3 / ST-4 compressed first-byte socket reset
+   Raw gzip 200 with listenRaw body [{ reset: true }]. Outcome was
+   decode_failure (encoding=gzip). Expected: transport_error / reset
+   (peekFirst maps reset and a clean end both to null, so pullDecoded
+   starts a decoder on empty input).
+
+2. R-1 / C-14 unframed close-delimited 402
+   402 with a valid JSON accepts payload and FIN, no Content-Length and
+   not chunked. Outcome was ok / unproven; clone().json() succeeded.
+   Expected: never ok (unproven ok is only for identity, 2xx, GET/POST).
+   Control (same test, then a sibling paid row): a 63 KiB framed valid
+   402 challenge still parsed as ok and still paid. Control was GREEN.
+
+3. Formatting refusal keeps its own reason
+   appendUntrustedOutcome on a proven-ok body under an injected scrub
+   deadline (_setScrubNowForTests) withheld the body, but the returned
+   record had no reason field (undefined), not scrub_deadline. format.ts
+   remaps a formatting withhold of an ok body to unrenderable/invalid_utf8
+   and does not surface lastWithholdReason.
+
+4. session_start replay after a settled withhold
+   Paid session_start against a real 402 hop then a Content-Length
+   invalid-UTF-8 body: first call paid once, returned
+   PAID_UNRENDERABLE_SENTENCE, and (per Q2-d) granted a session.
+   listX402Settlements() had no kind/reason tags on the receipt.
+   After _clearAllSessions(), a second start (odd-hop 402 then the same
+   body) fired a second payment (payments.count 2) and granted again.
+   Expected: return the stored reason/text with payments.count === 1;
+   receipt tags kind=unrenderable, reason=invalid_utf8 (no body bytes,
+   no size numbers).
+
+J2 / item-4 rows that were already GREEN at 982d199 (kept in the official
+file; not downgraded; see J3.txt):
+
+5. E7-1 unpaid: 103 then a truncated framed 200 (Content-Length: 20,
+   body "short") was a typed error, never ok.
+
+6. E7-1 paid: the same shape locked host and payee.
+
+7. E7-2 paid: 103 then 101 locked host and payee.
+   (Unpaid E7-2 already lives in tests/cto-sev3-bounds.test.ts and was
+   not edited.)
+
+8. C-14 paid: a 63 KiB framed valid challenge still paid (not locked).
+
+RB-9 / Q3 bars at 982d199 (fresh process, production transport):
+
+  identity 1 / 16, gzip 1 / 16, deflate 1 / 16, br 1 / 16, gzip-bomb
+  (1 GiB zeros through gzip, pre-built incrementally in the server
+  process), br-lgwin22, br-lgwin24: all bars GREEN (ext <= 4 MiB, RSS
+  <= 24 MiB, median of 5 <= 250 ms, every run <= 500 ms, 5 samples).
+  16 MiB compressed/identity rows were oversize (or identity-16
+  close-delimited oversize). lgwin 24 was refused as
+  transport_error/unsupported_encoding (allowed). gzip-bomb was
+  oversize (decoded cap engaged).
+
+  empty-flood (3 MiB empty gzip members, close-delimited): kind was
+  transport_error/wire_cap on every run (expected), time and RSS bars
+  GREEN (median 9.57 ms, rssDelta 1.375 MiB), but peak
+  external+arrayBuffers was 4.938 MiB (runs 4.375..4.938), which is
+  RED against the 4 MiB bar. The bar was not raised. See J3.txt.
+
+  OPEN -> PR B: RB-9 empty-flood stays in this suite as an executing
+  expected-fail at the unchanged 4 MiB external+arrayBuffers bar (not
+  deleted, not skipped). It runs every time; if it starts passing, the
+  suite flags it. PR A does not claim ADR RB-9 conformance. See
+  tests/cto-sev3-rb9-bars.test.ts.
+
+Official vitest at 982d199:
+  tests/cto-sev3-r3-redfirst.test.ts  4 failed | 4 passed (8)
+  tests/cto-sev3-rb9-bars.test.ts     1 failed | 11 passed (12)

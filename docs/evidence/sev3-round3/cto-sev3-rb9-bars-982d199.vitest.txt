@@ -1,0 +1,48 @@
+(!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+  - ESM syntax in a file loaded as CommonJS (vitest.config.ts:1:1). Use a `.mjs` extension or set `"type": "module"` in the closest package.json
+Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+
+ RUN  v4.1.12 /workspace/maintainer/sec-20261204-01-bridge/work/pr-sev3
+
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > identity 1 MiB (or special) stays within bars 165ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > identity 16 MiB (or special) stays within bars 173ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > gzip 1 MiB (or special) stays within bars 164ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > gzip 16 MiB (or special) stays within bars 197ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > deflate 1 MiB (or special) stays within bars 156ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > deflate 16 MiB (or special) stays within bars 200ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > br 1 MiB (or special) stays within bars 201ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > br 16 MiB (or special) stays within bars 559ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > gzip-bomb 1 MiB (or special) stays within bars 2277ms
+ × tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > empty-flood 3 MiB (or special) stays within bars 206ms
+   → ext 5 MiB: expected false to be true // Object.is equality
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > br-lgwin22 1 MiB (or special) stays within bars 220ms
+ ✓ tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > br-lgwin24 1 MiB (or special) stays within bars 216ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/cto-sev3-rb9-bars.test.ts > RB-9 fresh-process bars (Q3) > empty-flood 3 MiB (or special) stays within bars
+AssertionError: ext 5 MiB: expected false to be true // Object.is equality
+
+- Expected
++ Received
+
+- true
++ false
+
+ ❯ assertBars tests/cto-sev3-rb9-bars.test.ts:69:73
+     67| function assertBars(row: Rb9) {
+     68|   expect(row.timesMs.length, JSON.stringify(row)).toBe(5)
+     69|   expect(row.bars.extOk, `ext ${row.externalArrayBuffersDeltaMiB} MiB`…
+       |                                                                         ^
+     70|   expect(row.bars.rssOk, `rss ${row.rssDeltaMiB} MiB`).toBe(true)
+     71|   expect(row.bars.medianOk, `median ${row.medianMs} ms`).toBe(true)
+ ❯ tests/cto-sev3-rb9-bars.test.ts:106:5
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 11 passed (12)
+   Start at  21:09:53
+   Duration  4.97s (transform 107ms, setup 135ms, import 9ms, tests 4.74s, environment 0ms)
+

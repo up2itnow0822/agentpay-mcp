@@ -7,6 +7,10 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+vi.mock('../src/utils/wallet-binding.js', () => ({
+  assertExpectedSmartWallet: vi.fn().mockResolvedValue(undefined),
+}));
+
 // ─── Mock agentwallet-sdk ──────────────────────────────────────────────────
 
 // We hoist this mock factory so it's available before module import
@@ -103,6 +107,7 @@ import {
 const mockCreateX402Client = vi.mocked(createX402Client);
 import { adaptX402Mock, install402ProbeConnector } from './helpers/x402-harness.js';
 import { _resetSpendIntentStore } from '../src/utils/spend-intent.js';
+import { SCRUB_BUDGET_PLACEHOLDER, SCRUB_WITHHOLD_THRESHOLD_BYTES } from '../src/utils/scrub-bounds.js';
 
 /** x402_session_start now requires a cap and an approved payee (F3). */
 type StartInput = Parameters<typeof rawHandleX402SessionStart>[0];
@@ -1969,5 +1974,58 @@ describe('isUrlCoveredBySession (prefix scope)', () => {
   it('still rejects other origins even when query params match', () => {
     const session = prefixSession('https://api.example.com/v1?version=2');
     expect(isUrlCoveredBySession('https://evil.example.com/v1?version=2', session)).toBe(false);
+  });
+});
+
+describe('CTO-116 / SO F1 session tools withhold isError', () => {
+  const T = SCRUB_WITHHOLD_THRESHOLD_BYTES;
+  const PH = SCRUB_BUDGET_PLACEHOLDER;
+  const CANARY = 'zqSESSIONCANARY116_' + 'ABCDEFGH0123456789';
+  const bigBody = (n = T) => CANARY + 'x'.repeat(Math.max(0, n - CANARY.length));
+
+  beforeEach(() => {
+    install402ProbeConnector();
+    _resetSpendIntentStore();
+    vi.clearAllMocks();
+    _clearAllSessions();
+    mockSignMessage.mockResolvedValue(MOCK_SIGN_RESULT);
+  });
+
+  afterEach(() => {
+    _clearAllSessions();
+    vi.restoreAllMocks();
+  });
+
+  it('x402_session_start unpaid T body returns isError and no canary', async () => {
+    setupFreeEndpointMock(bigBody());
+    const result = await handleX402SessionStart({ endpoint: TEST_ENDPOINT });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain(PH);
+    expect(result.content[0]!.text).not.toContain(CANARY);
+  });
+
+  it('x402_session_start paid T body returns isError, keeps the session payment narration, no canary', async () => {
+    setupX402PaymentMock({ body: bigBody() });
+    const result = await handleX402SessionStart({ endpoint: TEST_ENDPOINT });
+    expect(result.isError).toBe(true);
+    const text = result.content[0]!.text;
+    expect(text).toContain(PH);
+    expect(text).not.toContain(CANARY);
+  });
+
+  it('x402_session_fetch of a T body returns isError and no canary', async () => {
+    const sessionId = await createSessionViaStart();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(bigBody(), { status: 200 }));
+    try {
+      const result = await handleX402SessionFetch({
+        session_id: sessionId,
+        url: `${TEST_ENDPOINT}/data`,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]!.text).toContain(PH);
+      expect(result.content[0]!.text).not.toContain(CANARY);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
